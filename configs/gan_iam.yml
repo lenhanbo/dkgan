@@ -9,6 +9,9 @@ char_width: 16
 training:
   dset_split: 'trnval'
   epochs: 70
+  workers: 2
+  validate_during_training: true
+  auto_eval: false
   lr_policy: 'linear'
   start_decay_epoch: 25
   n_epochs_decay: 45
@@ -21,9 +24,9 @@ training:
   adam_b2: 0.999
   lambda_kl: 0.0001
   # sampling and saving
-  sample_iter_val: 200
+  sample_iter_val: 0
   print_iter_val: 20
-  start_save_epoch_val: 30
+  start_save_epoch_val: 1
   save_epoch_val: 1
   sample_dir: 'imgs'
   ckpt_dir: 'ckpts'

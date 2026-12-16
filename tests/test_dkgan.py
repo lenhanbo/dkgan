@@ -55,11 +55,13 @@ class LocalBranchTests(unittest.TestCase):
         e = StyleEncoder(**cfg.EncModel).eval()
         w = WriterIdentifier(**cfg.WidModel).eval()
         params = [p for m in [g, e] for name, p in m.named_parameters() if 'local.' in name]
-        self.assertEqual(sum(p.numel() for p in params), 875140)
+        k = cfg.EncModel.local_tokens
+        # Only the learned query table depends on the number of tokens.
+        self.assertEqual(sum(p.numel() for p in params), 874116 + k * 256)
         ref = torch.randn(2, 1, 32, 64)
         lengths = torch.tensor([32, 64])
         style, tokens = e(ref, lengths, w.cnn_backbone, return_local=True)
-        self.assertEqual(tokens.shape, (2, 4, 256))
+        self.assertEqual(tokens.shape, (2, k, 256))
         z = torch.cat([torch.randn(2, 32), style.detach()], dim=1)
         words, n = torch.tensor([[1, 2, 0], [4, 5, 6]]), torch.tensor([2, 3])
         with torch.no_grad():
@@ -74,7 +76,7 @@ class LocalBranchTests(unittest.TestCase):
         self.assertFalse(torch.equal(image, off))
         for i, c in enumerate([128, 64, 64], 1):
             t = trace[f'block{i}']
-            self.assertEqual(t['kernels'].shape, (2, 4, c, 3, 3))
+            self.assertEqual(t['kernels'].shape, (2, k, c, 3, 3))
             a = t['routing']
             torch.testing.assert_close(a.sum(1), torch.ones_like(a[:, 0]))
         image.square().mean().backward()
@@ -83,7 +85,7 @@ class LocalBranchTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(param.grad).all())
         self.assertGreater(e.local.queries.grad.norm().item(), 0)
         with torch.no_grad():
-            shuffled = g(z, words, n, tokens[:, [3, 0, 1, 2]])
+            shuffled = g(z, words, n, tokens.roll(1, dims=1))
             torch.testing.assert_close(image, shuffled, atol=2e-5, rtol=2e-5)
 
     def test_cross_pairs(self):

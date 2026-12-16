@@ -405,7 +405,8 @@ class AdversarialModel(BaseModel):
                     and epoch >= opt.training.start_save_epoch_val
                     and epoch % opt.training.save_epoch_val == 0):
                 scores = self.validate()
-                self.print(str(scores))
+                self.print(f"[Epoch {epoch}/{opt.training.epochs}] "
+                           f"FID: {scores['FID']:.6f} | KID (x100): {scores['KID']:.6f}")
                 if scores['KID'] < best_kid:
                     best_kid = float(scores['KID'])
                     self.save('best', epoch, KID=best_kid, FID=float(scores['FID']))

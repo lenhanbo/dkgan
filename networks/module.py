@@ -72,16 +72,39 @@ class StyleEncoder(nn.Module):
 
     def forward(self, img, img_len, wid_cnn_backbone=None, vae_mode=False,
                 return_local=False, trace=None):
-        if self.share_wid:
-            feat = wid_cnn_backbone(img)
+        backbone = wid_cnn_backbone if self.share_wid else self.cnn_backbone
+        if self.training:
+            feat = backbone(img)
+            out_e = self.cnn_wid(feat)
         else:
-            feat = self.cnn_backbone(img)
+            # Reflection padding must see the actual right edge of each reference.
+            # Group equal widths so both backbone and style head run before padding.
+            groups = {}
+            for index, width in enumerate(img_len.tolist()):
+                groups.setdefault(int(width), []).append(index)
+            if len(groups) == 1:
+                feat = backbone(img[..., :next(iter(groups))])
+                out_e = self.cnn_wid(feat)
+            else:
+                features, heads, order = [], [], []
+                for width, indices in groups.items():
+                    part = backbone(img[indices, ..., :width])
+                    features.append(part)
+                    heads.append(self.cnn_wid(part))
+                    order.extend(indices)
+                restore = torch.tensor(order, device=img.device).argsort()
 
+                def merge(parts):
+                    size = max(p.size(-1) for p in parts)
+                    padded = [nn.functional.pad(p, (0, size - p.size(-1))) for p in parts]
+                    return torch.cat(padded, dim=0).index_select(0, restore)
+
+                feat, out_e = merge(features), merge(heads)
         tokens = None
         if return_local and self.local is not None:
             tokens = self.local(feat, img_len, trace)
         img_len = img_len // self.reduce_len_scale
-        out_e = self.cnn_wid(feat).squeeze(-2)
+        out_e = out_e.squeeze(-2)
         img_len_mask = _len2mask(img_len, out_e.size(-1)).unsqueeze(1).float().detach()
         assert img_len.min() > 0, img_len.cpu().numpy()
         style = (out_e * img_len_mask).sum(dim=-1) / (img_len.unsqueeze(1).float() + 1e-8)

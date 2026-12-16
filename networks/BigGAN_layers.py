@@ -151,7 +151,7 @@ class Attention(nn.Module):
         # Learnable gain parameter
         self.gamma = P(torch.tensor(0.), requires_grad=True)
 
-    def forward(self, x, y=None):
+    def forward(self, x, y=None, valid=None):
         # Apply convs
         theta = self.theta(x)
         phi = F.max_pool2d(self.phi(x), [2, 2])
@@ -164,7 +164,12 @@ class Attention(nn.Module):
             print(phi.shape)
         g = g.view(-1, self.ch // 2, x.shape[2] * x.shape[3] // 4)
         # Matmul and softmax to get attention maps
-        beta = F.softmax(torch.bmm(theta.transpose(1, 2), phi), -1)
+        logits = torch.bmm(theta.transpose(1, 2), phi)
+        if valid is not None:
+            # Every character occupies an even number of columns at each stage.
+            keys = valid[..., ::2].expand(-1, 1, x.size(2) // 2, -1).flatten(2)
+            logits = logits.masked_fill(~keys, float('-inf'))
+        beta = F.softmax(logits, -1)
         # Attention map times g path
         o = self.o(torch.bmm(g, beta.transpose(1, 2)).view(-1, self.ch // 2, x.shape[2], x.shape[3]))
         return self.gamma * o + x
@@ -271,6 +276,30 @@ def groupnorm(x, norm_style):
     return F.group_norm(x, groups)
 
 
+def _word_bn(x, valid, layer, weight=None, bias=None):
+    """BatchNorm over the ink canvas only, using the existing checkpoint buffers."""
+    if valid is None or not layer.training:
+        return F.batch_norm(x, layer.stored_mean, layer.stored_var, weight, bias,
+                            layer.training, layer.momentum, layer.eps)
+
+    # valid is B x 1 x 1 x W. Use FP32 reductions under mixed precision.
+    values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+    count = (valid.sum() * x.size(2)).clamp_min(1)
+    dims = (0, 2, 3)
+    mean = (values * valid).sum(dims, keepdim=True) / count
+    centered = (values - mean) * valid
+    var = centered.square().sum(dims, keepdim=True) / count
+    # Like PyTorch BN, normalize with biased variance but store unbiased variance.
+    with torch.no_grad():
+        unbiased = var.flatten() * count / (count - 1).clamp_min(1)
+        layer.stored_mean.lerp_(mean.flatten().to(layer.stored_mean), layer.momentum)
+        layer.stored_var.lerp_(unbiased.to(layer.stored_var), layer.momentum)
+    out = centered * torch.rsqrt(var + layer.eps)
+    if weight is not None:
+        out = out * weight[None, :, None, None] + bias[None, :, None, None]
+    return out.to(x.dtype)
+
+
 # Class-conditional bn
 # output size is the number of channels, input size is for the linear layers
 # Andy's Note: this class feels messy but I'm not really sure how to clean it up
@@ -303,7 +332,7 @@ class ccbn(nn.Module):
             self.register_buffer('stored_mean', torch.zeros(output_size))
             self.register_buffer('stored_var', torch.ones(output_size))
 
-    def forward(self, x, y):
+    def forward(self, x, y, valid=None):
         # Calculate class-conditional gains and biases
         gain = (1 + self.gain(y)).view(y.size(0), -1, 1, 1)
         bias = self.bias(y).view(y.size(0), -1, 1, 1)
@@ -313,8 +342,7 @@ class ccbn(nn.Module):
         # else:
         else:
             if self.norm_style == 'bn':
-                out = F.batch_norm(x, self.stored_mean, self.stored_var, None, None,
-                                   self.training, 0.1, self.eps)
+                out = _word_bn(x, valid, self)
             elif self.norm_style == 'in':
                 out = F.instance_norm(x, self.stored_mean, self.stored_var, None, None,
                                       self.training, 0.1, self.eps)
@@ -357,14 +385,13 @@ class bn(nn.Module):
             self.register_buffer('stored_mean', torch.zeros(output_size))
             self.register_buffer('stored_var', torch.ones(output_size))
 
-    def forward(self, x, y=None):
+    def forward(self, x, y=None, valid=None):
         if self.cross_replica or self.mybn:
             gain = self.gain.view(1, -1, 1, 1)
             bias = self.bias.view(1, -1, 1, 1)
             return self.bn(x, gain=gain, bias=bias)
         else:
-            return F.batch_norm(x, self.stored_mean, self.stored_var, self.gain,
-                                self.bias, self.training, self.momentum, self.eps)
+            return _word_bn(x, valid, self, self.gain, self.bias)
 
 
 # Generator blocks
@@ -396,21 +423,28 @@ class GBlock(nn.Module):
         # upsample layers
         self.upsample = upsample
 
-    def forward(self, x, y, local_tokens=None, trace=None):
-        h = self.activation(self.bn1(x, y))
-        # h = self.activation(x)
-        # h=x
+    def forward(self, x, y, local_tokens=None, trace=None, valid=None, out_valid=None):
+        # cBN can turn padded zeros into nonzero features. Mask before each
+        # spatial convolution, including the optional local depthwise branch.
+        h = self.activation(self.bn1(x, y, valid=valid))
+        if valid is not None:
+            h = h * valid
         if self.upsample:
             h = self.upsample(h)
             x = self.upsample(x)
         content = self.conv1(h)
-        h = self.activation(self.bn2(content, y))
+        h = self.activation(self.bn2(content, y, valid=out_valid))
+        if out_valid is not None:
+            h = h * out_valid
         if local_tokens is not None:
             h = self.local(content, h, local_tokens, trace)
+            if out_valid is not None:
+                h = h * out_valid
         h = self.conv2(h)
         if self.learnable_sc:
             x = self.conv_sc(x)
-        return h + x
+        out = h + x
+        return out if out_valid is None else out * out_valid
 
 
 # Residual block for the discriminator

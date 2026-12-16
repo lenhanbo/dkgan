@@ -307,26 +307,27 @@ class Generator(nn.Module):
             if not self.local_style:
                 raise ValueError("Local tokens require a DKGAN generator")
             chunks = local_tokens.split(self.arch['out_channels'], dim=-1)
+        # A mask at the final image alone cannot prevent invalid features from
+        # leaking into the last character. Track widths at each resolution.
+        widths = y_lens.to(device=h.device, dtype=torch.long) * self.bottom_width
+        valid = _len2mask(widths, h.size(-1), torch.bool)[:, None, None, :]
+        h = h * valid
         for index, blocklist in enumerate(self.blocks):
-            if chunks is None:
-                h = blocklist[0](h, ys[index])
-            else:
-                detail = trace.setdefault(f"block{index+1}", {}) if trace is not None else None
-                h = blocklist[0](h, ys[index], chunks[index], detail)
+            scale = self.arch['upsample'][index][1]
+            out_valid = valid.repeat_interleave(scale, dim=-1) if scale != 1 else valid
+            args = {}
+            if chunks is not None:
+                args["local_tokens"] = chunks[index]
+                args["trace"] = trace.setdefault(f"block{index+1}", {}) if trace is not None else None
+            h = blocklist[0](h, ys[index], valid=valid, out_valid=out_valid, **args)
+            valid = out_valid
             for block in blocklist[1:]:
-                h = block(h, ys[index])
+                h = block(h, ys[index], valid=valid) * valid
 
-        # Apply batchnorm-relu-conv-tanh at output
-        output = torch.tanh(self.output_layer(h))
-
-        # Mask blanks
-        if not self.training:
-            out_lens = y_lens * output.size(-2) // 2
-            mask = _len2mask(out_lens.int(), output.size(-1), torch.float32).to(z.device).detach()
-            mask = mask.unsqueeze(1).unsqueeze(1)
-            output = output * mask + (mask - 1)
-
-        return output
+        # Keep the Sequential and its state_dict names for older checkpoints.
+        norm, activation, conv = self.output_layer
+        h = activation(norm(h, valid=valid)) * valid
+        return torch.tanh(conv(h)).masked_fill(~valid, -1.0)
 
 
 

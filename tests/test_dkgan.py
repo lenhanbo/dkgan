@@ -6,6 +6,7 @@ from torch.nn import functional as F
 
 from evaluation import pairs_for
 from lib.utils import yaml2config
+from networks.BigGAN_layers import Attention
 from networks.BigGAN_networks import Generator
 from networks.local_style import LocalStyleEncoder, depthwise_bank
 from networks.module import StyleEncoder, WriterIdentifier
@@ -36,6 +37,17 @@ class LocalBranchTests(unittest.TestCase):
         self.assertEqual(a[0, :, :, 6:].count_nonzero(), 0)
         torch.testing.assert_close(a[0, :, :, :6].sum(0), torch.ones(3, 6))
         torch.testing.assert_close(a[1].sum(0), torch.ones(3, 16))
+
+    @torch.no_grad()
+    def test_generator_attention_ignores_padded_keys(self):
+        layer = Attention(16, which_conv=torch.nn.Conv2d).eval()
+        layer.gamma.fill_(1)  # A zero gain would bypass attention entirely.
+        x = torch.randn(2, 16, 8, 12)
+        x[0, ..., 4:] = 100
+        valid = torch.arange(12)[None, None, None, :] < torch.tensor([4, 12])[:, None, None, None]
+        batch = layer(x, valid=valid)
+        torch.testing.assert_close(batch[:1, ..., :4], layer(x[:1, ..., :4]))
+        torch.testing.assert_close(batch[1:], layer(x[1:]))
 
     def test_three_stages_and_random_bypass(self):
         cfg = yaml2config('configs/configs.yml')

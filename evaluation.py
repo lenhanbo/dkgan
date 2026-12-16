@@ -1,0 +1,200 @@
+"""Reproducible paired one-shot evaluation for IAM, with uncropped previews."""
+import csv
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image, ImageDraw, ImageFont
+from torch.utils.data import DataLoader, Subset
+
+from fid_kid.fid_kid_pad import calculate_kid_fid
+from lib.datasets import Hdf5Dataset, get_dataset
+
+
+def transcript(dataset, index):
+    start, length = int(dataset.lb_seek_idxs[index]), int(dataset.lb_lens[index])
+    return ''.join(map(chr, dataset.lbs[start:start + length]))
+
+
+def pairs_for(dataset, mode, seed, limit=None):
+    """One target per record, independent of model weights and loader batch size."""
+    if mode not in ('replication', 'cross'):
+        raise ValueError(mode)
+    writers = defaultdict(list)
+    for i, writer in enumerate(dataset.wids):
+        writers[int(writer)].append(i)
+    rng = np.random.default_rng(seed)
+    refs = {}
+    if mode == 'cross':
+        # Two distinct transcripts suffice to provide one valid alternative
+        # for every target, even when a writer repeats a word many times.
+        for group in writers.values():
+            shuffled = rng.permutation(group).tolist()
+            a = shuffled[0]
+            text = transcript(dataset, a)
+            b = next((i for i in shuffled if transcript(dataset, i) != text), None)
+            if b is not None:
+                for i in group:
+                    refs[i] = b if transcript(dataset, i) == text else a
+    ids = list(range(len(dataset))) if mode == 'replication' else sorted(refs)
+    if limit:
+        ids = rng.permutation(ids)[:limit].tolist()
+    return [(refs.get(i, i), i) for i in ids]
+
+
+def noise_for(model, indices, seed):
+    # Each target gets the same noise even when its reference or batch changes.
+    return torch.stack([torch.randn(model.noise_dim,
+                                    generator=torch.Generator().manual_seed(seed + int(i)))
+                        for i in indices]).to(model.device)
+
+
+@torch.no_grad()
+def synthesize(model, batch, labels, lengths, noise, local=True, trace=None):
+    images, widths = batch[:2]
+    device = model.device
+    if local:
+        mean, tokens = model.encode_reference(images.to(device), widths.to(device), trace=trace)
+    else:
+        mean = model.models.E(images.to(device), widths.to(device), model.models.W.cnn_backbone)
+        tokens = None
+    latent = torch.cat((noise.to(device), mean), dim=1)
+    return model.models.G(latent, labels.long().to(device), lengths.to(device), tokens, trace)
+
+
+def generate_batches(model, dataset, pairs, size, seed, local):
+    for start in range(0, len(pairs), size):
+        refs, ids = zip(*pairs[start:start + size])
+        batch = Hdf5Dataset.collect_fn([dataset[i] for i in refs])
+        labels, lengths = model.label_converter.encode_batch([transcript(dataset, i) for i in ids])
+        images = synthesize(model, batch, labels, lengths, noise_for(model, ids, seed), local)
+        yield images, lengths * model.opt.char_width
+
+
+def panel(image):
+    pixels = ((image.detach().cpu().squeeze(0) + 1) * 127.5).round().clamp(0, 255).byte()
+    return Image.fromarray(pixels.numpy()).convert('RGB')
+
+
+@torch.no_grad()
+def save_preview(model, dataset, path, count=8, seed=123456, baseline=None,
+                 diagnostics=False, pairs=None):
+    """Reference, GT, optional independent HiGAN, then OFF/ON with identical noise."""
+    path = Path(path)
+    path.parent.mkdir(exist_ok=True, parents=True)
+    model.set_mode('eval')
+    if baseline is not None:
+        baseline.set_mode('eval')
+    if pairs is None:
+        pairs = pairs_for(dataset, 'cross', seed, limit=count)
+    if not pairs:
+        raise ValueError('No eligible reference/target pairs for preview')
+    has_local = model.models.G.local_style
+    titles = ['Reference', 'Ground truth']
+    if baseline is not None:
+        titles.append('HiGAN')
+    titles += ['Local OFF', 'Local ON'] if has_local else ['HiGAN']
+    rows = []
+    for row, (r, i) in enumerate(pairs[:count]):
+        ref, target = dataset[r], dataset[i]
+        batch = Hdf5Dataset.collect_fn([ref])
+        labels, lengths = model.label_converter.encode_batch([transcript(dataset, i)])
+        noise = noise_for(model, [i], seed)
+        inputs = (batch, labels, lengths, noise)
+        pictures = [ref[0], target[0]]
+        if baseline is not None:
+            pictures.append(synthesize(baseline, *inputs, local=False)[0])
+        pictures.append(synthesize(model, *inputs, local=False)[0])
+        if has_local:
+            trace = {} if diagnostics and row == 0 else None
+            pictures.append(synthesize(model, *inputs, trace=trace)[0])
+            if trace is not None:
+                save_diagnostics(trace, path.parent)
+        caption = f"writer {int(dataset.wids[i])}    {transcript(dataset, r)}  ->  {transcript(dataset, i)}"
+        rows.append((caption, [panel(x) for x in pictures]))
+    col = max(186, 16 + 2 * max(pic.width for _, pics in rows for pic in pics))
+    canvas = Image.new('RGB', (col * len(titles), 38 + len(rows) * 102), '#f2f5f9')
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.truetype('font/arial.ttf', 15)
+    draw.rectangle((0, 0, canvas.width, 35), fill='#19354b')
+    for j, title in enumerate(titles):
+        draw.text((j * col + 8, 9), title, fill='white', font=font)
+    for row, (caption, pics) in enumerate(rows):
+        top = 38 + row * 102
+        draw.text((8, top + 2), caption, fill='#234e69', font=font)
+        for j, pic in enumerate(pics):
+            canvas.paste(pic.resize((2 * pic.width, 2 * pic.height), Image.Resampling.NEAREST),
+                         (j * col + 8, top + 25))
+    canvas.save(path)
+
+
+def save_diagnostics(trace, output):
+    def cosine(t):
+        x = torch.nn.functional.normalize(t[0].flatten(1).float(), dim=1)
+        return (x @ x.T).cpu().tolist()
+
+    stats = {name: cosine(trace[name]) for name in ('tokens_before', 'tokens')}
+    maps = {'assignment': trace['assignment'][0].cpu().numpy()}
+    for stage in ('block1', 'block2', 'block3'):
+        item = trace[stage]
+        maps[stage] = item['routing'][0].cpu().numpy()
+        stats[stage] = {'scale': float(item['scale']), 'ratio': float(item['ratio'][0]),
+                        'kernel_cosine': cosine(item['kernels'])}
+    np.savez_compressed(output / 'maps.npz', **maps)
+    (output / 'diagnostics.json').write_text(json.dumps(stats, indent=2))
+
+
+def evaluate(model, output, modes=('replication', 'cross'), seed=123456,
+             limit=None, num_previews=8, local=True, metrics=True, baseline=None):
+    output = Path(output)
+    output.mkdir(exist_ok=True, parents=True)
+    model.set_mode('eval')
+    cfg = model.opt
+    data = get_dataset(cfg.dataset, cfg.valid.dset_split)
+    real = data if cfg.valid.dset_name == cfg.dataset else get_dataset(
+        cfg.valid.dset_name, cfg.valid.dset_split)
+    if len(real) != len(data):
+        raise ValueError('Reference and real datasets must be index aligned')
+    results = {}
+    for mode in modes:
+        pairs = pairs_for(data, mode, seed, limit)
+        if not pairs:
+            raise ValueError(f'No eligible pairs for {mode}')
+        dest = output / mode
+        dest.mkdir(exist_ok=True)
+        with (dest / 'pairs.csv').open('w', encoding='utf8', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['writer', 'reference_index', 'target_index', 'reference', 'target'])
+            for r, i in pairs:
+                writer.writerow([int(data.wids[i]), r, i, transcript(data, r), transcript(data, i)])
+        if num_previews:
+            order = np.random.default_rng(seed).permutation(len(pairs))[:num_previews]
+            save_preview(model, data, dest / 'preview.png', num_previews, seed, baseline,
+                         diagnostics=True, pairs=[pairs[i] for i in order])
+        scores = {'samples': len(pairs), 'seed': seed, 'mode': mode, 'dims': cfg.valid.dims,
+                  'local': bool(model.models.G.local_style and local), 'dataset': cfg.dataset,
+                  'split': cfg.valid.dset_split, 'preprocess': 'spisgan_pad1_crop4h'}
+        if metrics:
+            if len(pairs) < 3:
+                raise ValueError('FID/KID require at least 3 samples for this estimator')
+            bs = cfg.valid.batch_size
+            loader = DataLoader(Subset(real, [i for _, i in pairs]), batch_size=bs,
+                                collate_fn=Hdf5Dataset.metric_collect_fn, shuffle=False)
+            generated = generate_batches(model, data, pairs, bs, seed, local)
+            state = np.random.get_state()
+            try:
+                np.random.seed(seed)
+                with torch.no_grad():
+                    scores.update(calculate_kid_fid(cfg.valid, loader, generated, None, model.device))
+            finally:
+                np.random.set_state(state)
+            if not all(math.isfinite(scores[k]) for k in ('FID', 'KID', 'KID_raw')):
+                raise FloatingPointError('Non-finite FID or KID')
+        print(json.dumps(scores, indent=2))
+        results[mode] = scores
+        (dest / 'metrics.json').write_text(json.dumps(scores, indent=2))
+        (output / 'metrics.json').write_text(json.dumps(results, indent=2))
+    return results

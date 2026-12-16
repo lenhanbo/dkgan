@@ -3,6 +3,7 @@ import torch
 
 #-\'.ü!"#%&()*+,/:;?
 Alphabets = {
+    'spisgan_iam': "` ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'-\"/,.+_!#&():;?*",
     'all': '` ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\'-"/,.+_',# n_class: 72
     'iam_word': '` ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\'-"/,.+', # n_class: 71
     'rimes_word': '` ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789%\'-/Éàâçèéêëîïôùû' # n_class: 81
@@ -30,6 +31,11 @@ class strLabelConverter(object):
         for i, char in enumerate(alphabet):
             # NOTE: 0 is reserved for 'blank' required by wrap_ctc
             self.dict[char] = i
+
+    def encode_batch(self, texts):
+        labels = [torch.tensor(self.encode(t), dtype=torch.long) for t in texts]
+        lengths = torch.tensor([len(t) for t in labels], dtype=torch.int32)
+        return torch.nn.utils.rnn.pad_sequence(labels, batch_first=True), lengths
 
     def encode(self, text, max_len=None):
         """Support batch or single str.

@@ -80,6 +80,13 @@ class Hdf5Dataset(Dataset):
         return imgs, img_lens, lbs, lb_lens, wids
 
     @staticmethod
+    def metric_collect_fn(batch):
+        """Report true widths for real FID images, leaving encoder lengths intact."""
+        imgs, _, labels, label_lens, writers = Hdf5Dataset.collect_fn(batch)
+        widths = torch.tensor([img.shape[-1] for img, _, _ in batch], dtype=torch.long)
+        return imgs, widths, labels, label_lens, writers
+
+    @staticmethod
     def sort_collect_fn(batch):
         imgs, lbs, wids = zip(*batch)
         img_lens = np.array([img.size(-1) for img in imgs]).astype(np.int32)
@@ -113,6 +120,9 @@ class Hdf5Dataset(Dataset):
 
 
 def get_dataset(name, split):
+    if name == 'spisgan_iam':
+        from lib.spisgan import SpiSGANHDF5Dataset
+        return SpiSGANHDF5Dataset(os.environ.get('SPISGAN_ROOT', './data'), split)
     tag = '_'.join(name.split('_')[:2])
     alphabet_key = 'rimes_word' if tag.startswith('rimes') else 'all'
     transforms = [ToTensor(), Normalize([0.5], [0.5])]

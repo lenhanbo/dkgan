@@ -9,9 +9,23 @@ Code apapted from https://github.com/bioinf-jku/TTUR and  https://github.com/mbi
 import numpy as np
 import torch
 from scipy import linalg
-import cv2
 from torch.nn.functional import adaptive_avg_pool2d
-from sklearn.metrics.pairwise import polynomial_kernel
+try:
+    from sklearn.metrics.pairwise import polynomial_kernel
+except ModuleNotFoundError as exc:
+    if exc.name != 'sklearn':
+        raise
+
+    def polynomial_kernel(X, Y=None, degree=3, gamma=None, coef0=1):
+        """Dense polynomial kernel for installations without scikit-learn."""
+        if gamma is None:
+            gamma = 1.0 / X.shape[1]
+        gram = X @ (X if Y is None else Y).T
+        gram *= gamma
+        gram += coef0
+        gram **= degree
+        return gram
+
 # import matplotlib.pyplot as plt
 import sys
 
@@ -25,57 +39,34 @@ from fid_kid.inception import InceptionV3
 # from inception import InceptionV3
 
 
+def prepare_spisgan_images(imgs, img_lens):
+    """Apply SpiS-GAN fid_kid.py preprocessing to a real or generated batch."""
+    # Never overwrite the caller's images. Only fully padded tails are replaced.
+    width = imgs.size(-1)
+    target = 4 * imgs.size(-2)
+    columns = torch.arange(width, device=imgs.device)
+    tail = columns[None, :] >= img_lens.to(imgs.device).reshape(-1, 1)
+    all_pad = ((imgs == -1).all(dim=(1, 2)) | ~tail).all(dim=1, keepdim=True)
+    imgs = imgs.masked_fill((tail & all_pad)[:, None, None, :], 1.0)
+    imgs = (imgs + 1) / 2
+    if imgs.size(1) == 1:
+        imgs = imgs.repeat(1, 3, 1, 1)
+    if width < target:
+        return torch.nn.functional.pad(imgs, (0, target - width, 0, 0), value=1.0)
+    return imgs[..., :target]
+
+
 def get_activations(data_source, n_batches, max_img_width, model, dims, device):
-    """Calculates the activations of the pool_3 layer for all images.
-    Params:
-    -- data_source  : List of image files paths
-    -- model       : Instance of inception model
-    -- batch_size  : Batch size of images for the model to process at once.
-                     Make sure that the number of samples is a multiple of
-                     the batch size, otherwise some samples are ignored. This
-                     behavior is retained to match the original FID score
-                     implementation.
-    -- dims        : Dimensionality of features returned by Inception
-    -- cuda        : If set to True, use GPU
-    -- verbose     : If set to True and parameter out_step is given, the number
-                     of calculated batches is reported.
-    Returns:
-    -- A numpy array of dimension (num images, dims) that contains the
-       activations of the given tensor when feeding inception with the
-       query tensor.
-    """
+    """Keep the HiGAN call signature. SpiS-GAN uses 4 * height for both sets."""
     model.eval()
     pred_arr = []
     for batch in tqdm(data_source, total=n_batches):
-        imgs, img_lens = batch[:2]
-        imgs, img_lens = imgs.to(device), img_lens.to(device)
-        imgs = (imgs + 1) / 2
-        # print('imgs min:{} max:{}'.format(imgs.min().item(), imgs.max().item()))
-
-        if imgs.size(1) == 1:
-            imgs = imgs.repeat(1, 3, 1, 1)
-
-        if imgs.size(-1) < max_img_width:
-            pad_width = max_img_width - imgs.size(-1)
-            imgs = torch.nn.functional.pad(imgs, [0, pad_width, 0, 0], value=0.)
-            # import matplotlib.pyplot as plt
-            # plt.subplot(211)
-            # plt.imshow(imgs[0, 0].cpu().numpy(), cmap='binary')
-            # plt.subplot(212)
-            # plt.imshow(imgs[1, 0].cpu().numpy(), cmap='binary')
-            # plt.show()
-
+        imgs = prepare_spisgan_images(batch[0].to(device), batch[1])
         with torch.no_grad():
-            # print(images.type())
             pred = model(imgs)[0]
-
-        # If model output is not scalar, apply global spatial average pooling.
-        # This happens if you choose a dimensionality not equal 2048.
         if pred.size(2) != 1 or pred.size(3) != 1:
             pred = adaptive_avg_pool2d(pred, output_size=(1, 1))
-
-        # pred_arr[start:end] = pred.cpu().data.numpy().reshape(pred.size(0), -1)
-        pred_arr.append(pred.cpu().data.numpy().reshape(pred.size(0), -1))
+        pred_arr.append(pred.cpu().numpy().reshape(pred.size(0), -1))
 
     pred_arr = np.concatenate(pred_arr, axis=0)
     assert pred_arr.shape[-1] == dims
@@ -115,7 +106,7 @@ def calculate_frechet_distance(mu1, sigma1, mu2, sigma2, eps=1e-6):
     diff = mu1 - mu2
 
     # Product might be almost singular
-    covmean, _ = linalg.sqrtm(sigma1.dot(sigma2), disp=False)
+    covmean = linalg.sqrtm(sigma1.dot(sigma2))
     if not np.isfinite(covmean).all():
         msg = ('fid calculation produces singular product; '
                'adding %s to diagonal of cov estimates') % eps
@@ -310,5 +301,6 @@ def calculate_kid_fid(cfg, data_loader, generator, max_img_width, device):
     else:
         mmd2s = ret
 
-    return {'FID': fid_value, 'KID': mmd2s.mean()*100}
+    kid_raw = float(mmd2s.mean())
+    return {'FID': fid_value, 'KID': kid_raw * 100, 'KID_raw': kid_raw}
 

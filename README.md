@@ -1,3 +1,9 @@
+# DKGAN
+
+Start with [the Kaggle and CLI guide](DKGAN.md) for the IAM experiments, checkpoints and evaluation. The original HiGAN README follows for historical reference.
+
+---
+
 # HiGAN
 
 ## NEWs

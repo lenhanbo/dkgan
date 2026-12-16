@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import BigGAN_layers as layers
+from .local_style import LocalModulation
 from networks.utils import init_weights, _len2mask, make_one_hot
 
 # Architectures for G
@@ -37,7 +38,7 @@ class Generator(nn.Module):
                  G_activation=nn.ReLU(inplace=False),
                  BN_eps=1e-5, SN_eps=1e-12, G_fp16=False,
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
-                 one_hot=False, first_layer=False, one_hot_k=1):
+                 one_hot=False, first_layer=False, one_hot_k=1, local_style=False):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -232,11 +233,18 @@ class Generator(nn.Module):
         if self.init != 'none':
             self = init_weights(self, self.init)
 
+        self.local_style = local_style
+        if local_style:
+            if self.arch['out_channels'] != [128, 64, 64]:
+                raise ValueError("DKGAN expects HiGAN G_ch=64 and resolution=32")
+            for stage, channels in zip(self.blocks, self.arch['out_channels']):
+                stage[0].local = LocalModulation(channels)
+
     # Note on this forward function: we pass in a y vector which has
     # already been passed through G.shared to enable easy class-wise
     # interpolation later. If we passed in the one-hot and then ran it through
     # G.shared in this forward function, it would be harder to handle.
-    def forward(self, z, y, y_lens):
+    def forward(self, z, y, y_lens, local_tokens=None, trace=None):
         # If hierarchical, concatenate zs and ys
         if self.hier:
             zs = torch.split(z, self.z_chunk_size, 1)
@@ -294,10 +302,18 @@ class Generator(nn.Module):
         else:
             h = h.view(h.size(0), -1, self.bottom_width, self.bottom_height)
 
-        # Loop over blocks
+        chunks = None
+        if local_tokens is not None:
+            if not self.local_style:
+                raise ValueError("Local tokens require a DKGAN generator")
+            chunks = local_tokens.split(self.arch['out_channels'], dim=-1)
         for index, blocklist in enumerate(self.blocks):
-            # Second inner loop in case block has multiple layers
-            for block in blocklist:
+            if chunks is None:
+                h = blocklist[0](h, ys[index])
+            else:
+                detail = trace.setdefault(f"block{index+1}", {}) if trace is not None else None
+                h = blocklist[0](h, ys[index], chunks[index], detail)
+            for block in blocklist[1:]:
                 h = block(h, ys[index])
 
         # Apply batchnorm-relu-conv-tanh at output

@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+from networks.local_style import LocalStyleEncoder
 from networks.block import Conv2dBlock, ActFirstResBlock, DeepBLSTM, DeepGRU, DeepLSTM
 from networks.utils import _len2mask, init_weights
 
@@ -7,7 +8,7 @@ from networks.utils import _len2mask, init_weights
 class StyleEncoder(nn.Module):
     # style_dim: 96  resolution: 32  max_dim: 512  in_channel: 1  init: 'N02'  SN_param: false
     def __init__(self, style_dim=32, resolution=16, max_dim=256, in_channel=1, init='N02',
-                 SN_param=False, norm='none', share_wid=True):
+                 SN_param=False, norm='none', share_wid=True, local_style=False, local_tokens=4):
 
         super(StyleEncoder, self).__init__()
         self.reduce_len_scale = 16
@@ -67,12 +68,18 @@ class StyleEncoder(nn.Module):
         torch.nn.init.constant_(self.logvar.weight.data, 0.)
         torch.nn.init.constant_(self.logvar.bias.data, -10.)
 
-    def forward(self, img, img_len, wid_cnn_backbone=None, vae_mode=False):
+        self.local = LocalStyleEncoder(tokens=local_tokens) if local_style else None
+
+    def forward(self, img, img_len, wid_cnn_backbone=None, vae_mode=False,
+                return_local=False, trace=None):
         if self.share_wid:
             feat = wid_cnn_backbone(img)
         else:
             feat = self.cnn_backbone(img)
 
+        tokens = None
+        if return_local and self.local is not None:
+            tokens = self.local(feat, img_len, trace)
         img_len = img_len // self.reduce_len_scale
         out_e = self.cnn_wid(feat).squeeze(-2)
         img_len_mask = _len2mask(img_len, out_e.size(-1)).unsqueeze(1).float().detach()
@@ -83,9 +90,10 @@ class StyleEncoder(nn.Module):
         if vae_mode:
             logvar = self.logvar(style)
             encode_z = self.sample(mu, logvar)
-            return encode_z, mu, logvar
+            result = (encode_z, mu, logvar)
         else:
-            return mu
+            result = mu
+        return (result, tokens) if return_local else result
 
     @staticmethod
     def sample(mu, logvar):

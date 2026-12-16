@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+runs/
+*.hdf5
+*.h5
+*.pth
+*.pt
+*.ckpt
+.pytest_cache/

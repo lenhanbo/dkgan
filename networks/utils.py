@@ -230,10 +230,10 @@ def ctc_greedy_decoder(probs_seq, blank_index=0):
 
 
 def make_one_hot(labels, len_labels, n_class):
-    one_hot = torch.zeros((labels.shape[0], labels.shape[1], n_class), dtype=torch.float32)
-    for i in range(len(labels)):
-        one_hot[i, np.array(range(len_labels[i])), labels[i,:len_labels[i]]-1]=1
-    return one_hot
+    positions = torch.arange(labels.shape[1], device=labels.device)
+    valid = positions[None, :] < len_labels.to(labels.device)[:, None]
+    indices = (labels.long() - 1).clamp_min(0)
+    return torch.nn.functional.one_hot(indices, n_class).float() * valid[..., None]
 
 
 def rand_clip(imgs, img_lens, min_clip_width=64):

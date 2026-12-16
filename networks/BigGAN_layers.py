@@ -396,16 +396,17 @@ class GBlock(nn.Module):
         # upsample layers
         self.upsample = upsample
 
-    def forward(self, x, y):
+    def forward(self, x, y, local_tokens=None, trace=None):
         h = self.activation(self.bn1(x, y))
         # h = self.activation(x)
         # h=x
         if self.upsample:
             h = self.upsample(h)
             x = self.upsample(x)
-        h = self.conv1(h)
-        h = self.activation(self.bn2(h, y))
-        # h = self.activation(h)
+        content = self.conv1(h)
+        h = self.activation(self.bn2(content, y))
+        if local_tokens is not None:
+            h = self.local(content, h, local_tokens, trace)
         h = self.conv2(h)
         if self.learnable_sc:
             x = self.conv_sc(x)

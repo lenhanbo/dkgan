@@ -1,6 +1,5 @@
 import torch
 import numpy as np
-from copy import deepcopy
 
 # Utility file to seed rngs
 def seed_rng(seed):
@@ -51,14 +50,13 @@ class Distribution(torch.Tensor):
             data = np.random.gamma(shape=1, scale=self.scale, size=self.size())
             self.data = torch.from_numpy(data).type(type).to(device)
             # return self.variable
-        return deepcopy(self).detach()
+        return self.as_subclass(torch.Tensor).detach().clone()
 
     # # Silly hack: overwrite the to() method to wrap the new object
     # # in a distribution as well
     def to(self, *args, **kwargs):
-        new_obj = Distribution(self)
+        new_obj = super().to(*args, **kwargs).as_subclass(Distribution)
         new_obj.init_distribution(self.dist_type, **self.dist_kwargs)
-        new_obj.data = super().to(*args, **kwargs)
         return new_obj
 
 # Convenience function to prepare a z vector

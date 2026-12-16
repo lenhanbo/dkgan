@@ -1,5 +1,4 @@
 import torch, os
-from PIL import Image
 from munch import Munch
 from itertools import chain
 import matplotlib.pyplot as plt
@@ -14,14 +13,13 @@ except ModuleNotFoundError:
     from tensorboardX import SummaryWriter
 
 from fid_kid.fid_kid_pad import calculate_kid_fid
-from networks.utils import _info, set_requires_grad, get_scheduler, idx_to_words, words_to_images, rand_clip
+from networks.utils import _info, set_requires_grad, get_scheduler, idx_to_words, rand_clip
 from networks.BigGAN_networks import Generator, Discriminator
 from networks.module import Recognizer, WriterIdentifier, StyleEncoder
 from lib.datasets import get_dataset, get_collect_fn, Hdf5Dataset
 from lib.alphabet import strLabelConverter, get_lexicon, get_true_alphabet, Alphabets
-from lib.utils import draw_image, get_logger, AverageMeterManager, option_to_string
+from lib.utils import get_logger, AverageMeterManager, option_to_string
 from networks.rand_dist import prepare_z_dist, prepare_y_dist
-from lib.datasets import Hdf5Dataset
 
 
 class BaseModel(object):
@@ -34,6 +32,8 @@ class BaseModel(object):
         self.logger = None
         self.writer = None
         alphabet_key = 'rimes_word' if opt.dataset.startswith('rimes') else 'all'
+        if opt.dataset == 'spisgan_iam':
+            alphabet_key = opt.dataset
         self.alphabet = Alphabets[alphabet_key]
         self.label_converter = strLabelConverter(alphabet_key)
         self.collect_fn = get_collect_fn(opt.training.sort_input)
@@ -80,7 +80,9 @@ class BaseModel(object):
 
         ckpt['Epoch'] = epoch_done
         ckpt_save_path = os.path.join(self.log_root, self.opt.training.ckpt_dir, tag + '.pth')
-        torch.save(ckpt, ckpt_save_path)
+        os.makedirs(os.path.dirname(ckpt_save_path), exist_ok=True)
+        torch.save(ckpt, ckpt_save_path + '.tmp')
+        os.replace(ckpt_save_path + '.tmp', ckpt_save_path)
 
     def load(self, ckpt, map_location=None, modules=None):
         if modules is None:
@@ -89,10 +91,7 @@ class BaseModel(object):
             modules = [modules]
 
         print('load checkpoint from ', ckpt)
-        if map_location is None:
-            ckpt = torch.load(ckpt)
-        else:
-            ckpt = torch.load(ckpt, map_location=map_location)
+        ckpt = torch.load(ckpt, map_location=map_location or 'cpu', weights_only=True)
 
         if len(modules) == 0:
             for model in self.models.values():
@@ -100,6 +99,8 @@ class BaseModel(object):
         else:
             for model in modules:
                 model.load_state_dict(ckpt[type(model).__name__])
+
+        return ckpt
 
     def set_mode(self, mode='eval'):
         for model in self.models.values():
@@ -126,6 +127,10 @@ class AdversarialModel(BaseModel):
                                    get_true_alphabet(opt.dataset),
                                    max_length=self.opt.training.max_word_len)
         self.max_valid_image_width = self.opt.char_width * self.opt.training.max_word_len
+        if not self.lexicon:
+            raise ValueError("Training lexicon empty. Run from the repository root.")
+        if opt.GenModel.get("local_style", False) != opt.EncModel.get("local_style", False):
+            raise ValueError("Encoder and generator local_style switches must match")
         self.noise_dim = self.opt.GenModel.style_dim - self.opt.EncModel.style_dim
 
         generator = Generator(**opt.GenModel).to(device)
@@ -144,7 +149,22 @@ class AdversarialModel(BaseModel):
         self.ctc_loss = CTCLoss(zero_infinity=True, reduction='mean')
         self.classify_loss = CrossEntropyLoss()
 
-    def train(self):
+    def encode_reference(self, images, widths, training=False, trace=None):
+        return self.models.E(images, widths, self.models.W.cnn_backbone,
+                             vae_mode=training, return_local=True, trace=trace)
+
+    def generate_training_pair(self, images, widths, labels, lengths):
+        # Only reference generation uses local conditioning. E(fake) for
+        # latent reconstruction still returns the original global mean.
+        z = self.z.sample_()
+        random_images = self.models.G(z, labels, lengths)
+        (style, mu, logvar), local = self.encode_reference(images, widths, training=True)
+        noise = torch.randn(images.size(0), self.noise_dim, device=images.device)
+        conditioned = self.models.G(torch.cat((noise, style), -1), labels, lengths, local)
+        return random_images, conditioned, mu, logvar, z
+
+    def train(self, resume=None, max_steps=None):
+        self.create_logger()
         self.info()
 
         def KLloss(mu, logvar):
@@ -153,36 +173,26 @@ class AdversarialModel(BaseModel):
         opt = self.opt
         self.z = prepare_z_dist(opt.training.batch_size, opt.GenModel.style_dim, self.device,
                                 seed=self.opt.seed)
-        self.y = prepare_y_dist(opt.training.batch_size, len(self.lexicon), self.device, seed=self.opt.seed)
-
-        self.eval_z = prepare_z_dist(opt.training.eval_batch_size, opt.GenModel.style_dim, self.device,
-                                     seed=self.opt.seed)
-        self.eval_y = prepare_y_dist(opt.training.eval_batch_size, len(self.lexicon), self.device,
-                                     seed=self.opt.seed)
+        self.y = prepare_y_dist(opt.training.batch_size, len(self.lexicon), "cpu", seed=self.opt.seed)
 
         self.train_loader = DataLoader(
             get_dataset(opt.dataset, opt.training.dset_split),
             batch_size=opt.training.batch_size,
             shuffle=True,
             collate_fn=self.collect_fn,
-            num_workers=4,
+            num_workers=opt.training.get("workers", 2),
             drop_last=True
         )
 
-        self.tst_loader = DataLoader(
-            get_dataset(opt.dataset, opt.valid.dset_split),
-            batch_size=opt.training.eval_batch_size // 2,
-            shuffle=True,
-            collate_fn=self.collect_fn
-        )
-
-        self.tst_loader2 = DataLoader(
-            get_dataset(opt.dataset, opt.training.dset_split),
-            batch_size=opt.training.eval_batch_size // 2,
-            shuffle=True,
-            collate_fn=self.collect_fn,
-            num_workers=4
-        )
+        if len(self.train_loader) == 0:
+            raise ValueError("No complete training batch")
+        self.preview_data = None
+        if opt.training.sample_iter_val:
+            from evaluation import pairs_for
+            split = opt.training.get('preview_split', opt.training.dset_split)
+            self.preview_data = get_dataset(opt.dataset, split)
+            self.preview_pairs = pairs_for(self.preview_data, 'cross', opt.seed,
+                                           limit=opt.training.sample_nrow)
 
         self.optimizers = Munch(
             G=torch.optim.Adam(chain(self.models.G.parameters(), self.models.E.parameters()),
@@ -207,7 +217,27 @@ class AdversarialModel(BaseModel):
         ctc_len_scale = 8
         best_kid = np.inf
         iter_count = 0
-        for epoch in range(1, self.opt.training.epochs):
+        start = 1
+        if resume:
+            state = self.load(resume)
+            if 'optimizers' not in state:
+                raise ValueError("Training requires resume.pth with optimizer states")
+            if state['Epoch'] >= opt.training.epochs:
+                raise ValueError("--epochs must exceed the completed epoch in resume.pth")
+            for name in self.optimizers:
+                self.optimizers[name].load_state_dict(state['optimizers'][name])
+                self.lr_schedulers[name].load_state_dict(state['schedulers'][name])
+            start = state['Epoch'] + 1
+            iter_count = state['iteration']
+            best_kid = state['best_kid']
+            torch.set_rng_state(state['rng'])
+            if self.device.type == "cuda" and state.get('cuda_rng') is not None:
+                torch.cuda.set_rng_state(state['cuda_rng'], self.device)
+            ns = state['numpy_rng']
+            np.random.set_state((ns[0], np.asarray(ns[1], dtype=np.uint32), *ns[2:]))
+            del state
+        first_iteration = iter_count
+        for epoch in range(start, self.opt.training.epochs + 1):
             for i, (imgs, img_lens, lbs, lb_lens, wids) in enumerate(self.train_loader):
                 #############################
                 # Prepare inputs & Network Forward
@@ -235,20 +265,12 @@ class AdversarialModel(BaseModel):
                 self.averager_meters.update('real_wid_loss', real_wid_loss.item())
 
                 with torch.no_grad():
-                    self.y.sample_()
-                    sampled_words = idx_to_words(self.y, self.lexicon, self.opt.training.capitalize_ratio)
-                    fake_lbs, fake_lb_lens = self.label_converter.encode(sampled_words)
+                    sampled_words = idx_to_words(self.y.sample_().tolist(), self.lexicon, self.opt.training.capitalize_ratio)
+                    fake_lbs, fake_lb_lens = self.label_converter.encode_batch(sampled_words)
                     fake_lbs, fake_lb_lens = fake_lbs.to(device).detach(), fake_lb_lens.to(device).detach()
 
-                    self.z.sample_()
-                    fake_imgs = self.models.G(self.z, fake_lbs, fake_lb_lens)
-
-                    enc_styles, _, _ = self.models.E(real_imgs, real_img_lens,
-                                                     self.models.W.cnn_backbone, vae_mode=True)
-                    noises = torch.randn((real_imgs.size(0), self.opt.GenModel.style_dim
-                                          - self.opt.EncModel.style_dim)).float().to(device)
-                    enc_z = torch.cat([noises, enc_styles], dim=-1)
-                    style_imgs = self.models.G(enc_z, fake_lbs, fake_lb_lens)
+                    fake_imgs, style_imgs, _, _, _ = self.generate_training_pair(
+                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens)
 
                     cat_fake_imgs = torch.cat([fake_imgs, style_imgs], dim=0)
                     cat_fake_lb_lens = fake_lb_lens.repeat(2,).detach()
@@ -265,7 +287,10 @@ class AdversarialModel(BaseModel):
                 self.averager_meters.update('real_disc_loss', real_disc_loss.item())
                 self.averager_meters.update('fake_disc_loss', fake_disc_loss.item())
 
-                (real_ctc_loss + disc_loss + real_wid_loss).backward()
+                d_loss = real_ctc_loss + disc_loss + real_wid_loss
+                if not torch.isfinite(d_loss):
+                    raise FloatingPointError(f"Non-finite discriminator loss at iteration {iter_count}")
+                d_loss.backward()
                 self.optimizers.D.step()
 
                 #############################
@@ -279,21 +304,13 @@ class AdversarialModel(BaseModel):
                     ##########################
                     # Prepare Fake Inputs
                     ##########################
-                    self.y.sample_()
-                    sampled_words = idx_to_words(self.y, self.lexicon, self.opt.training.capitalize_ratio)
-                    fake_lbs, fake_lb_lens = self.label_converter.encode(sampled_words)
+                    sampled_words = idx_to_words(self.y.sample_().tolist(), self.lexicon, self.opt.training.capitalize_ratio)
+                    fake_lbs, fake_lb_lens = self.label_converter.encode_batch(sampled_words)
                     fake_lbs, fake_lb_lens = fake_lbs.to(device).detach(), fake_lb_lens.to(device).detach()
                     fake_img_lens = fake_lb_lens * self.opt.char_width
 
-                    self.z.sample_()
-                    fake_imgs = self.models.G(self.z, fake_lbs, fake_lb_lens)
-
-                    enc_styles, enc_mu, enc_logvar = self.models.E(real_imgs, real_img_lens,
-                                                                   self.models.W.cnn_backbone, vae_mode=True)
-                    noises = torch.randn((real_imgs.size(0), self.opt.GenModel.style_dim
-                                          - self.opt.EncModel.style_dim)).float().to(device)
-                    enc_z = torch.cat([noises, enc_styles], dim=-1)
-                    style_imgs = self.models.G(enc_z, fake_lbs, fake_lb_lens)
+                    fake_imgs, style_imgs, enc_mu, enc_logvar, z = self.generate_training_pair(
+                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens)
                     style_img_lens = fake_lb_lens * self.opt.char_width
 
                     ### Concatenating all generated images in a batch ###
@@ -318,7 +335,7 @@ class AdversarialModel(BaseModel):
 
                     ### Latent Style Reconstruction ###
                     styles = self.models.E(fake_imgs, fake_img_lens, self.models.W.cnn_backbone)
-                    info_loss = torch.mean(torch.abs(styles - self.z[:, -self.opt.EncModel.style_dim:].detach()))
+                    info_loss = torch.mean(torch.abs(styles - z[:, -self.opt.EncModel.style_dim:].detach()))
 
                     ### Writer Identify Loss ###
                     recn_wid_logits = self.models.W(style_imgs, style_img_lens)
@@ -348,6 +365,8 @@ class AdversarialModel(BaseModel):
                              gp_info * info_loss + \
                              gp_wid * fake_wid_loss + \
                              self.opt.training.lambda_kl * kl_loss
+                    if not torch.isfinite(g_loss):
+                        raise FloatingPointError(f"Non-finite generator loss at iteration {iter_count}")
                     g_loss.backward()
                     self.averager_meters.update('adv_loss', adv_loss.item())
                     self.averager_meters.update('fake_ctc_loss', fake_ctc_loss.item())
@@ -375,99 +394,44 @@ class AdversarialModel(BaseModel):
                         for key, val in meter_vals.items():
                             self.writer.add_scalar('loss/%s' % key, val, iter_count + 1)
 
-                if (iter_count + 1) % self.opt.training.sample_iter_val == 0:
-                    if not (self.logger and self.writer):
-                        self.create_logger()
-
-                    sample_root = os.path.join(self.log_root, self.opt.training.sample_dir)
-                    if not os.path.exists(sample_root):
-                        os.makedirs(sample_root)
-                    self.sample_images(iter_count + 1)
-
                 iter_count += 1
+                interval = opt.training.sample_iter_val
+                if interval and iter_count % interval == 0:
+                    self.sample_images(iter_count)
+                if max_steps and iter_count - first_iteration >= max_steps:
+                    break
 
-            if epoch:
-                ckpt_root = os.path.join(self.log_root, self.opt.training.ckpt_dir)
-                if not os.path.exists(ckpt_root):
-                    os.makedirs(ckpt_root)
-
-                self.save('last', epoch)
-                if epoch >= self.opt.training.start_save_epoch_val and \
-                        epoch % self.opt.training.save_epoch_val == 0:
-                    self.print('Calculate FID_KID')
-                    scores = self.validate()
-                    fid, kid = scores['FID'], scores['KID']
-                    self.print('FID:{} KID:{}'.format(fid, kid))
-
-                    if kid < best_kid:
-                        best_kid = kid
-                        self.save('best', epoch, KID=kid, FID=fid)
-                    if self.writer:
-                        self.writer.add_scalar('valid/FID', fid, epoch)
-                        self.writer.add_scalar('valid/KID', kid, epoch)
-
+            if (opt.training.get("validate_during_training", True)
+                    and epoch >= opt.training.start_save_epoch_val
+                    and epoch % opt.training.save_epoch_val == 0):
+                scores = self.validate()
+                self.print(str(scores))
+                if scores['KID'] < best_kid:
+                    best_kid = float(scores['KID'])
+                    self.save('best', epoch, KID=best_kid, FID=float(scores['FID']))
+                for key, val in scores.items():
+                    self.writer.add_scalar('valid/' + key, val, epoch)
             for scheduler in self.lr_schedulers.values():
-                scheduler.step(epoch)
+                scheduler.step()
+            ns = np.random.get_state()
+            self.save('last', epoch)
+            self.save('resume', epoch, iteration=iter_count, best_kid=best_kid,
+                      optimizers={k: v.state_dict() for k, v in self.optimizers.items()},
+                      schedulers={k: v.state_dict() for k, v in self.lr_schedulers.items()},
+                      rng=torch.get_rng_state(),
+                      cuda_rng=torch.cuda.get_rng_state(self.device) if self.device.type == 'cuda' else None,
+                      numpy_rng=(ns[0], ns[1].tolist(), *ns[2:]))
+            self.print(f"Saved epoch {epoch} at step {iter_count}")
+            if max_steps and iter_count - first_iteration >= max_steps:
+                break
+        self.writer.close()
 
     def sample_images(self, iteration_done=0):
-        self.set_mode('eval')
-
-        device = self.device
-        batchA = next(iter(self.tst_loader))
-        batchB = next(iter(self.tst_loader2))
-        batch = Hdf5Dataset.merge_batch(batchA, batchB, device)
-        imgs, img_lens, lbs, lb_lens, wids = batch
-
-        real_imgs, real_img_lens = imgs.to(device), img_lens.to(device)
-        real_lbs, real_lb_lens = lbs.to(device), lb_lens.to(device)
-
-        with torch.no_grad():
-            self.eval_z.sample_()
-            recn_imgs = None
-            if 'E' in self.models:
-                enc_styles = self.models.E(real_imgs, real_img_lens, self.models.W.cnn_backbone)
-                noises = torch.randn((real_imgs.size(0), self.opt.GenModel.style_dim
-                                      - self.opt.EncModel.style_dim)).float().to(device)
-                enc_z = torch.cat([noises, enc_styles], dim=-1)
-                recn_imgs = self.models.G(enc_z, real_lbs, real_lb_lens)
-
-            fake_real_imgs = self.models.G(self.eval_z, real_lbs, real_lb_lens)
-
-            self.eval_y.sample_()
-            sampled_words = idx_to_words(self.eval_y, self.lexicon, self.opt.training.capitalize_ratio)
-            sampled_words[-2] = sampled_words[-1]
-            fake_lbs, fake_lb_lens = self.label_converter.encode(sampled_words)
-            fake_lbs, fake_lb_lens = fake_lbs.to(device), fake_lb_lens.to(device)
-            fake_imgs = self.models.G(self.eval_z, fake_lbs, fake_lb_lens)
-
-            max_img_len = max([real_imgs.size(-1), fake_real_imgs.size(-1), fake_imgs.size(-1)])
-            img_shape = [real_imgs.size(2), max_img_len, real_imgs.size(1)]
-
-            real_imgs = F.pad(real_imgs, [0, max_img_len - real_imgs.size(-1), 0, 0], value=-1.)
-            fake_real_imgs = F.pad(fake_real_imgs, [0, max_img_len - fake_real_imgs.size(-1), 0, 0], value=-1.)
-            fake_imgs = F.pad(fake_imgs, [0, max_img_len - fake_imgs.size(-1), 0, 0], value=-1.)
-            recn_imgs = F.pad(recn_imgs, [0, max_img_len - recn_imgs.size(-1), 0, 0], value=-1.) \
-                        if recn_imgs is not None else None
-
-            real_words = self.label_converter.decode(real_lbs, real_lb_lens)
-            real_labels = words_to_images(real_words, *img_shape)
-            rand_labels = words_to_images(sampled_words, *img_shape)
-
-            try:
-                sample_img_list = [real_labels.cpu(), real_imgs.cpu(), fake_real_imgs.cpu(),
-                                   fake_imgs.cpu(), rand_labels.cpu()]
-                if recn_imgs is not None:
-                    sample_img_list.insert(2, recn_imgs.cpu())
-                sample_imgs = torch.cat(sample_img_list, dim=2).repeat(1, 3, 1, 1)
-                res_img = draw_image(1 - sample_imgs.data, nrow=self.opt.training.sample_nrow, normalize=True)
-                save_path = os.path.join(self.log_root, self.opt.training.sample_dir,
-                                         'iter_{}.png'.format(iteration_done))
-                im = Image.fromarray(res_img)
-                im.save(save_path)
-                if self.writer:
-                    self.writer.add_image('Image', res_img.transpose((2, 0, 1)), iteration_done)
-            except RuntimeError as e:
-                print(e)
+        from pathlib import Path
+        from evaluation import save_preview
+        folder = Path(self.log_root) / self.opt.training.sample_dir
+        save_preview(self, self.preview_data, folder / f"iter_{iteration_done}.png",
+                     self.opt.training.sample_nrow, self.opt.seed, pairs=self.preview_pairs)
 
     def image_generator(self, source_dloader, style_guided=True):
         device = self.device
@@ -477,15 +441,14 @@ class AdversarialModel(BaseModel):
                 content_lbs, content_lb_lens = style_lbs.to(device), style_lb_lens.to(device)
 
                 if style_guided:
-                    enc_styles = self.models.E(style_imgs.to(device), style_img_lens.to(device),
-                                               self.models.W.cnn_backbone)
+                    enc_styles, local = self.encode_reference(style_imgs.to(device), style_img_lens.to(device))
                     noises = torch.randn((style_imgs.size(0), self.opt.GenModel.style_dim
                                           - self.opt.EncModel.style_dim)).float().to(device)
                     enc_z = torch.cat([noises, enc_styles], dim=-1)
                 else:
                     enc_z = torch.randn(style_imgs.size(0), self.opt.GenModel.style_dim).to(device)
 
-                fake_imgs = self.models.G(enc_z, content_lbs.long(), content_lb_lens.long())
+                fake_imgs = self.models.G(enc_z, content_lbs.long(), content_lb_lens.long(), local if style_guided else None)
                 fake_img_lens = content_lb_lens * self.opt.char_width
                 yield fake_imgs, fake_img_lens, content_lbs, content_lb_lens, style_wids.to(device)
 
@@ -497,18 +460,18 @@ class AdversarialModel(BaseModel):
         dset = get_dataset(dset_name, self.opt.valid.dset_split)
         dloader = DataLoader(
             dset,
-            collate_fn=self.collect_fn,
+            collate_fn=Hdf5Dataset.metric_collect_fn,
             batch_size=self.opt.valid.batch_size,
             shuffle=False,
-            num_workers=4
+            num_workers=self.opt.training.get('workers', 2)
         )
         # style images are resized
         source_dloader = DataLoader(
-            get_dataset(self.opt.valid.dset_name.strip('_org'), self.opt.valid.dset_split),
+            get_dataset(dset_name.removesuffix('_org'), self.opt.valid.dset_split),
             collate_fn=self.collect_fn,
             batch_size=self.opt.valid.batch_size,
             shuffle=False,
-            num_workers=4
+            num_workers=self.opt.training.get('workers', 2)
         )
         generator = self.image_generator(source_dloader, guided)
         fid_kid = calculate_kid_fid(self.opt.valid, dloader, generator, self.max_valid_image_width, self.device)
@@ -529,7 +492,7 @@ class AdversarialModel(BaseModel):
                 fake_lbs = torch.LongTensor(fake_lbs)
                 fake_lb_lens = torch.IntTensor([len(text)])
 
-                style0 = torch.randn((1, self.opt.GenModel.style_dim))
+                style0 = torch.randn((1, self.opt.EncModel.style_dim))
                 style1 = torch.randn(style0.size())
                 noise = torch.randn((1, self.noise_dim)).repeat(interp_num, 1).to(self.device)
 
@@ -553,7 +516,7 @@ class AdversarialModel(BaseModel):
         self.set_mode('eval')
 
         tst_loader = DataLoader(
-            get_dataset('iam_word', self.opt.training.dset_split),
+            get_dataset(self.opt.dataset, self.opt.training.dset_split),
             batch_size=self.opt.test.nrow,
             shuffle=True,
             collate_fn=self.collect_fn
@@ -580,13 +543,15 @@ class AdversarialModel(BaseModel):
 
                 fake_lbs = fake_lbs.repeat(nrow, 1).to(self.device)
                 fake_lb_lens = fake_lb_lens.repeat(nrow,).to(self.device)
-                enc_styles = self.models.E(real_imgs, real_img_lens, self.models.W.cnn_backbone).unsqueeze(1).\
-                                repeat(1, ncol, 1).view(nrow * ncol, self.opt.EncModel.style_dim)
+                enc_styles, local = self.encode_reference(real_imgs, real_img_lens)
+                enc_styles = enc_styles.repeat_interleave(ncol, 0)
+                if local is not None:
+                    local = local.repeat_interleave(ncol, 0)
                 noises = torch.randn((nrow, self.noise_dim)).unsqueeze(1).\
                                 repeat(1, ncol, 1).view(nrow * ncol, self.noise_dim).to(self.device)
                 enc_styles = torch.cat([noises, enc_styles], dim=-1)
 
-                gen_imgs = self.models.G(enc_styles, fake_lbs, fake_lb_lens)
+                gen_imgs = self.models.G(enc_styles, fake_lbs, fake_lb_lens, local)
                 gen_imgs = (1 - gen_imgs).squeeze().cpu().numpy() * 127
                 real_imgs = (1 - real_imgs).squeeze().cpu().numpy() * 127
                 plt.figure()
@@ -641,7 +606,7 @@ class AdversarialModel(BaseModel):
         self.set_mode('eval')
 
         tst_loader = DataLoader(
-            get_dataset('iam_word', self.opt.training.dset_split),
+            get_dataset(self.opt.dataset, self.opt.training.dset_split),
             batch_size=self.opt.test.nrow,
             shuffle=True,
             collate_fn=self.collect_fn
@@ -670,12 +635,12 @@ class AdversarialModel(BaseModel):
 
                 fake_lbs = fake_lbs.repeat(nrow, 1).to(self.device)
                 fake_lb_lens = fake_lb_lens.repeat(nrow,).to(self.device)
-                enc_styles = self.models.E(real_imgs, real_img_lens, self.models.W.cnn_backbone)
+                enc_styles, local = self.encode_reference(real_imgs, real_img_lens)
                 noises = torch.randn((nrow, self.noise_dim)).to(self.device)
                 enc_styles = torch.cat([noises, enc_styles], dim=-1)
 
                 real_imgs = (1 - real_imgs).squeeze().cpu().numpy() * 127
-                gen_imgs = self.models.G(enc_styles, fake_lbs, fake_lb_lens)
+                gen_imgs = self.models.G(enc_styles, fake_lbs, fake_lb_lens, local)
                 gen_imgs = (1 - gen_imgs).squeeze().cpu().numpy() * 127
                 space_indexs = get_space_index(text)
                 for idx in space_indexs:

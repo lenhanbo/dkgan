@@ -9,7 +9,7 @@ char_width: 16
 training:
   dset_split: 'train'
   preview_split: 'train'
-  epochs: 20
+  epochs: 10
   workers: 2
   validate_during_training: false
   auto_eval: true

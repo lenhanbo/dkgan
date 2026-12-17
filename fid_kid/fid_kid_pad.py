@@ -40,8 +40,6 @@ from fid_kid.inception import InceptionV3
 
 
 def prepare_spisgan_images(imgs, img_lens):
-    """Apply SpiS-GAN fid_kid.py preprocessing to a real or generated batch."""
-    # Never overwrite the caller's images. Only fully padded tails are replaced.
     width = imgs.size(-1)
     target = 4 * imgs.size(-2)
     columns = torch.arange(width, device=imgs.device)
@@ -57,7 +55,6 @@ def prepare_spisgan_images(imgs, img_lens):
 
 
 def get_activations(data_source, n_batches, max_img_width, model, dims, device):
-    """Keep the HiGAN call signature. SpiS-GAN uses 4 * height for both sets."""
     model.eval()
     pred_arr = []
     for batch in tqdm(data_source, total=n_batches):

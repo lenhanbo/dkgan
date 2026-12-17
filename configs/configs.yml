@@ -27,8 +27,6 @@ training:
   # sampling and saving
   sample_iter_val: 0
   print_iter_val: 20
-  start_save_epoch_val: 1
-  save_epoch_val: 1
   sample_dir: 'imgs'
   ckpt_dir: 'ckpts'
   lexicon: './data/english_words.txt'
@@ -40,7 +38,7 @@ training:
 
 
 valid:
-  n_generate: ~
+  epoch_samples: 4096  # Fixed subset before the final full evaluation
   dset_name: 'spisgan_iam'
   dset_split: 'test'
   batch_size: 8
@@ -121,7 +119,7 @@ OcrModel:
 
 
 EncModel:
-  local_tokens: 12
+  local_tokens: 16
   local_style: true
   style_dim: 96
   resolution: 16

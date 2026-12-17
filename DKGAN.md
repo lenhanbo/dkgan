@@ -10,7 +10,7 @@ Import [DKGAN_Kaggle.ipynb](notebooks/DKGAN_Kaggle.ipynb), bật GPU và Interne
 - Để trống `DATA_DIR` cho phép tải dữ liệu từ Hugging Face. Nếu đã gắn Kaggle Dataset, điền thư mục chứa cả hai file HDF5. Chương trình kiểm tra SHA-256, số ảnh, số writer và bảng ký tự.
 - Lưu output Kaggle sau mỗi phiên để dùng tiếp. Chọn `MODE = "resume"`, đặt `CHECKPOINT` trỏ tới `resume.pth` từ output cũ, đặt `EPOCHS` bằng tổng số epoch mong muốn. Ví dụ đã xong 8 epoch, đặt 20 để train thêm 12. Resume từ cuối epoch đã lưu gần nhất.
 - Với `MODE = "eval"`, dùng `last.pth` trong Kaggle Input hoặc điền `HF_REPO`, `HF_FILE`, `HF_TYPE`. Chọn đúng kiến trúc và số token khi nạp. Checkpoint DSConv không tương thích.
-- Mặc định notebook tính FID/KID mỗi epoch. Chỉ bật EVAL_AFTER_TRAIN khi cần chạy thêm phần đánh giá có ảnh sau khi train.
+- Đặt `EPOCH_EVAL_SAMPLES` để chọn số ảnh đánh giá giữa các epoch. Mặc định dùng cố định 4.096 ảnh test. Epoch cuối chạy đủ 25.766 ảnh IAM, kể cả khi chỉ train một epoch. Giữ `EVAL_AFTER_TRAIN = False` để không chạy thêm đánh giá có ảnh.
 
 ## Chạy bằng dòng lệnh
 
@@ -22,7 +22,11 @@ python train.py --data-root data/spisgan --output runs/dkgan
 python train.py --config configs/higan_spisgan.yml --data-root data/spisgan --output runs/higan
 ```
 
-Mặc định `train.py` ghi log mỗi 20 bước, tính FID và KID (×100) một lần sau mỗi epoch trên tập test với cùng nội dung ảnh mẫu, không tạo preview. `last.pth` và `resume.pth` được lưu mỗi epoch, `best.pth` theo KID thấp nhất. Dùng `--sample-every 200` để bật preview định kỳ hoặc `--auto-eval` để chạy thêm đánh giá có ảnh sau training. Chế độ thử nhanh `--max-steps` tắt đánh giá tự động.
+Mặc định `train.py` ghi log mỗi 20 bước và tính FID/KID một lần sau mỗi epoch với cùng nội dung ảnh mẫu, không tạo preview. Các epoch trước epoch cuối dùng `valid.epoch_samples` ảnh test được chọn theo seed cố định. Epoch cuối dùng toàn bộ tập test. Chế độ thử nhanh `--max-steps` tắt đánh giá tự động.
+
+Sau mỗi lần đánh giá, `eval_history.csv` trong thư mục chạy lưu epoch, phạm vi (`subset` hoặc `full`), số ảnh, seed, FID, KID (×100) và KID_raw. `resume.pth` mang theo lịch sử này khi đổi phiên Kaggle. Checkpoint cũ chưa có lịch sử chỉ ghi từ epoch tiếp theo.
+
+`last.pth` chứa điểm của epoch vừa xong. `best.pth` chọn KID thấp nhất trên cùng tập con và không so với điểm toàn tập. Khi chỉ chạy một epoch, cả hai checkpoint dùng kết quả toàn tập. Dùng `--sample-every 200` để bật preview định kỳ hoặc `--auto-eval` để chạy thêm đánh giá có ảnh sau training.
 
 ```bash
 python train.py --data-root data/spisgan --resume runs/dkgan/ckpts/resume.pth --epochs 25 --output runs/continued

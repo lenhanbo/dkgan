@@ -1,9 +1,14 @@
-import torch, os
+import csv
+import os
+from pathlib import Path
+
+import torch
 from munch import Munch
 from itertools import chain
 import matplotlib.pyplot as plt
 import numpy as np
 from torch.utils.data.dataloader import DataLoader
+from torch.utils.data import Subset
 from torch.nn import CTCLoss, CrossEntropyLoss
 import torch.nn.functional as F
 
@@ -215,7 +220,7 @@ class AdversarialModel(BaseModel):
         device = self.device
 
         ctc_len_scale = 8
-        best_kid = np.inf
+        history = []
         iter_count = 0
         start = 1
         if resume:
@@ -229,7 +234,7 @@ class AdversarialModel(BaseModel):
                 self.lr_schedulers[name].load_state_dict(state['schedulers'][name])
             start = state['Epoch'] + 1
             iter_count = state['iteration']
-            best_kid = state['best_kid']
+            history = state.get('eval_history', [])
             torch.set_rng_state(state['rng'])
             if self.device.type == "cuda" and state.get('cuda_rng') is not None:
                 torch.cuda.set_rng_state(state['cuda_rng'], self.device)
@@ -401,22 +406,14 @@ class AdversarialModel(BaseModel):
                 if max_steps and iter_count - first_iteration >= max_steps:
                     break
 
-            if (opt.training.get("validate_during_training", True)
-                    and epoch >= opt.training.start_save_epoch_val
-                    and epoch % opt.training.save_epoch_val == 0):
-                scores = self.validate()
-                self.print(f"[Epoch {epoch}/{opt.training.epochs}] "
-                           f"FID: {scores['FID']:.6f} | KID (x100): {scores['KID']:.6f}")
-                if scores['KID'] < best_kid:
-                    best_kid = float(scores['KID'])
-                    self.save('best', epoch, KID=best_kid, FID=float(scores['FID']))
-                for key, val in scores.items():
-                    self.writer.add_scalar('valid/' + key, val, epoch)
+            if opt.training.get("validate_during_training", True):
+                self.evaluate_epoch(epoch, history)
             for scheduler in self.lr_schedulers.values():
                 scheduler.step()
             ns = np.random.get_state()
-            self.save('last', epoch)
-            self.save('resume', epoch, iteration=iter_count, best_kid=best_kid,
+            self.save('last', epoch, evaluation=history[-1] if history and history[-1]['epoch'] == epoch else None)
+            self.save('resume', epoch, iteration=iter_count, eval_history=history,
+                      best_kid=self._best_subset_kid(history),
                       optimizers={k: v.state_dict() for k, v in self.optimizers.items()},
                       schedulers={k: v.state_dict() for k, v in self.lr_schedulers.items()},
                       rng=torch.get_rng_state(),
@@ -428,7 +425,6 @@ class AdversarialModel(BaseModel):
         self.writer.close()
 
     def sample_images(self, iteration_done=0):
-        from pathlib import Path
         from evaluation import save_preview
         folder = Path(self.log_root) / self.opt.training.sample_dir
         save_preview(self, self.preview_data, folder / f"iter_{iteration_done}.png",
@@ -454,11 +450,68 @@ class AdversarialModel(BaseModel):
                 yield fake_imgs, fake_img_lens, content_lbs, content_lb_lens, style_wids.to(device)
 
 
+    def _best_subset_kid(self, history):
+        size = self.opt.valid.get('epoch_samples', 4096)
+        return min((r['KID'] for r in history if r['scope'] == 'subset'
+                    and r['samples'] == size and r['seed'] == self.opt.seed), default=float('inf'))
+
+    def evaluate_epoch(self, epoch, history):
+        final = epoch == self.opt.training.epochs
+        limit = None if final else self.opt.valid.get('epoch_samples', 4096)
+        if not final and (not isinstance(limit, int) or limit < 3):
+            raise ValueError("valid.epoch_samples must be an integer >= 3")
+        scope = 'full' if final else 'subset'
+        seed = self.opt.seed
+        # Keep reference selection, generator noise and KID sampling reproducible
+        # without changing the RNG state used by the next training epoch.
+        numpy_state = np.random.get_state()
+        try:
+            with torch.random.fork_rng():
+                torch.manual_seed(seed)
+                np.random.seed(seed)
+                scores, count = self._validation_scores(True, limit)
+        finally:
+            np.random.set_state(numpy_state)
+
+        metrics = {key: float(value) for key, value in scores.items()}
+        row = dict(epoch=epoch, scope=scope, samples=count, seed=seed, **metrics)
+        # Compare only runs that used the same subset, never a full-test score.
+        best = not history or (not final and metrics['KID'] < self._best_subset_kid(history))
+        history.append(row)
+        path = Path(self.log_root) / 'eval_history.csv'
+        tmp = path.with_suffix('.csv.tmp')
+        with tmp.open('w', newline='', encoding='utf8') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerows(history)
+        tmp.replace(path)
+        self.print(f"[Epoch {epoch}/{self.opt.training.epochs}] {scope} n={count} | "
+                   f"FID: {metrics['FID']:.6f} | KID (x100): {metrics['KID']:.6f} | {path}")
+        if self.writer:
+            for key, value in metrics.items():
+                self.writer.add_scalar(f'valid/{scope}/{key}', value, epoch)
+
+        if best:
+            self.save('best', epoch, evaluation=row, **metrics)
+
     def validate(self, guided=True):
+        scores, _ = self._validation_scores(guided, None)
+        return scores
+
+    def _validation_scores(self, guided, limit):
         self.set_mode('eval')
         dset_name = self.opt.valid.dset_name if self.opt.valid.dset_name \
                     else self.opt.dataset
         dset = get_dataset(dset_name, self.opt.valid.dset_split)
+        source = get_dataset(dset_name.removesuffix('_org'), self.opt.valid.dset_split)
+        if len(dset) != len(source):
+            raise ValueError("Real and reference datasets must have matching lengths")
+        if limit is not None:
+            if limit >= len(dset):
+                raise ValueError(f"valid.epoch_samples must be smaller than the test set ({len(dset)})")
+            indices = np.random.default_rng(self.opt.seed).choice(len(dset), limit, replace=False)
+            indices = sorted(indices.tolist())
+            dset, source = Subset(dset, indices), Subset(source, indices)
         dloader = DataLoader(
             dset,
             collate_fn=Hdf5Dataset.metric_collect_fn,
@@ -468,7 +521,7 @@ class AdversarialModel(BaseModel):
         )
         # style images are resized
         source_dloader = DataLoader(
-            get_dataset(dset_name.removesuffix('_org'), self.opt.valid.dset_split),
+            source,
             collate_fn=self.collect_fn,
             batch_size=self.opt.valid.batch_size,
             shuffle=False,
@@ -476,7 +529,7 @@ class AdversarialModel(BaseModel):
         )
         generator = self.image_generator(source_dloader, guided)
         fid_kid = calculate_kid_fid(self.opt.valid, dloader, generator, self.max_valid_image_width, self.device)
-        return fid_kid
+        return fid_kid, len(dset)
 
     def eval_interp(self):
         self.set_mode('eval')

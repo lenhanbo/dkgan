@@ -137,7 +137,8 @@ def save_diagnostics(trace, output):
         return (x @ x.T).cpu().tolist()
 
     stats = {name: cosine(trace[name]) for name in ('tokens_before', 'tokens')}
-    maps = {'assignment': trace['assignment'][0].cpu().numpy()}
+    maps = {name: trace[name][0].cpu().numpy()
+            for name in ('assignment', 'reference_valid') if name in trace}
     for stage in ('block1', 'block2', 'block3'):
         item = trace[stage]
         maps[stage] = item['routing'][0].cpu().numpy()

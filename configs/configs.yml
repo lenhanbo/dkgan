@@ -119,7 +119,7 @@ OcrModel:
 
 
 EncModel:
-  local_tokens: 16
+  local_mode: direct
   local_style: true
   style_dim: 96
   resolution: 16

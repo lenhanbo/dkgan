@@ -8,7 +8,7 @@ from evaluation import pairs_for
 from lib.utils import yaml2config
 from networks.BigGAN_layers import Attention
 from networks.BigGAN_networks import Generator
-from networks.local_style import LocalStyleEncoder, depthwise_bank
+from networks.local_style import LocalStyleEncoder, SpatialTokens, depthwise_bank, routed_depthwise
 from networks.module import StyleEncoder, WriterIdentifier
 
 
@@ -38,6 +38,31 @@ class LocalBranchTests(unittest.TestCase):
         torch.testing.assert_close(a[0, :, :, :6].sum(0), torch.ones(3, 6))
         torch.testing.assert_close(a[1].sum(0), torch.ones(3, 16))
 
+    def test_routed_depthwise_matches_bank_and_gradients(self):
+        z = torch.randn(2, 5, 6, 7, dtype=torch.double, requires_grad=True)
+        kernels = torch.randn(2, 13, 5, 3, 3, dtype=torch.double, requires_grad=True)
+        routing = torch.randn(2, 13, 6, 7, dtype=torch.double).softmax(1).requires_grad_()
+        actual = routed_depthwise(z, kernels, routing)
+        expected = (depthwise_bank(z, kernels) * routing.unsqueeze(2)).sum(1)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(z)
+        inputs = z, kernels, routing
+        torch.testing.assert_close(torch.autograd.grad(actual, inputs, grad),
+                                   torch.autograd.grad(expected, inputs, grad))
+
+    def test_direct_excludes_reference_padding(self):
+        encoder = LocalStyleEncoder(mode='direct').eval()
+        x = torch.randn(2, 256, 3, 16, requires_grad=True)
+        lengths = torch.tensor([48, 128])
+        batch = encoder(x, lengths)
+        single = encoder(x[:1, :, :, :6], lengths[:1])
+        torch.testing.assert_close(batch.values[0, batch.valid[0]], single.values[0])
+        torch.testing.assert_close(batch.valid.sum(1), torch.tensor([18, 48]))
+        batch.values.square().mean().backward()
+        self.assertEqual(x.grad[0, :, :, 6:].count_nonzero(), 0)
+        self.assertFalse(hasattr(encoder, 'queries'))
+        self.assertFalse(hasattr(encoder, 'interaction'))
+
     @torch.no_grad()
     def test_generator_attention_ignores_padded_keys(self):
         layer = Attention(16, which_conv=torch.nn.Conv2d).eval()
@@ -55,13 +80,13 @@ class LocalBranchTests(unittest.TestCase):
         e = StyleEncoder(**cfg.EncModel).eval()
         w = WriterIdentifier(**cfg.WidModel).eval()
         params = [p for m in [g, e] for name, p in m.named_parameters() if 'local.' in name]
-        k = cfg.EncModel.local_tokens
-        # Only the learned query table depends on the number of tokens.
-        self.assertEqual(sum(p.numel() for p in params), 874116 + k * 256)
+        self.assertEqual(sum(p.numel() for p in params), 610435)
         ref = torch.randn(2, 1, 32, 64)
         lengths = torch.tensor([32, 64])
         style, tokens = e(ref, lengths, w.cnn_backbone, return_local=True)
-        self.assertEqual(tokens.shape, (2, k, 256))
+        k = 3 * 8
+        self.assertEqual(tokens.values.shape, (2, k, 256))
+        self.assertEqual(tokens.valid.sum(1).tolist(), [12, 24])
         z = torch.cat([torch.randn(2, 32), style.detach()], dim=1)
         words, n = torch.tensor([[1, 2, 0], [4, 5, 6]]), torch.tensor([2, 3])
         with torch.no_grad():
@@ -78,15 +103,19 @@ class LocalBranchTests(unittest.TestCase):
             t = trace[f'block{i}']
             self.assertEqual(t['kernels'].shape, (2, k, c, 3, 3))
             a = t['routing']
+            self.assertEqual(a[~tokens.valid].count_nonzero(), 0)
             torch.testing.assert_close(a.sum(1), torch.ones_like(a[:, 0]))
         image.square().mean().backward()
         for param in params:
             self.assertIsNotNone(param.grad)
             self.assertTrue(torch.isfinite(param.grad).all())
-        self.assertGreater(e.local.queries.grad.norm().item(), 0)
+        self.assertGreater(e.local.spatial.in_proj_weight.grad.norm().item(), 0)
         with torch.no_grad():
-            shuffled = g(z, words, n, tokens.roll(1, dims=1))
+            shuffled = g(z, words, n, SpatialTokens(tokens.values.roll(1, 1), tokens.valid.roll(1, 1)))
             torch.testing.assert_close(image, shuffled, atol=2e-5, rtol=2e-5)
+            one = tokens.values[0, tokens.valid[0]].unsqueeze(0)
+            alone = g(z[:1], words[:1, :2], n[:1], one)
+            torch.testing.assert_close(image[:1, ..., :32], alone, atol=2e-5, rtol=2e-5)
 
     def test_cross_pairs(self):
         class Words(SimpleNamespace):

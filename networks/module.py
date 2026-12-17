@@ -8,7 +8,8 @@ from networks.utils import _len2mask, init_weights
 class StyleEncoder(nn.Module):
     # style_dim: 96  resolution: 32  max_dim: 512  in_channel: 1  init: 'N02'  SN_param: false
     def __init__(self, style_dim=32, resolution=16, max_dim=256, in_channel=1, init='N02',
-                 SN_param=False, norm='none', share_wid=True, local_style=False, local_tokens=4):
+                 SN_param=False, norm='none', share_wid=True, local_style=False, local_tokens=4,
+                 local_mode='competitive'):
 
         super(StyleEncoder, self).__init__()
         self.reduce_len_scale = 16
@@ -68,7 +69,7 @@ class StyleEncoder(nn.Module):
         torch.nn.init.constant_(self.logvar.weight.data, 0.)
         torch.nn.init.constant_(self.logvar.bias.data, -10.)
 
-        self.local = LocalStyleEncoder(tokens=local_tokens) if local_style else None
+        self.local = LocalStyleEncoder(tokens=local_tokens, mode=local_mode) if local_style else None
 
     def forward(self, img, img_len, wid_cnn_backbone=None, vae_mode=False,
                 return_local=False, trace=None):

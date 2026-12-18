@@ -20,7 +20,7 @@ class EpochEvaluationTests(unittest.TestCase):
         cfg = yaml2config('configs/configs.yml')
         cfg.device = 'cpu'
         cfg.training.update(epochs=3, workers=0)
-        cfg.valid.update(epoch_samples=5, batch_size=3)
+        cfg.valid.update(num_previews=5, batch_size=3)
         self.model = AdversarialModel.__new__(AdversarialModel)
         BaseModel.__init__(self.model, cfg, temp.name)
         self.model.max_valid_image_width = 320
@@ -32,16 +32,17 @@ class EpochEvaluationTests(unittest.TestCase):
         ids = torch.cat([b[-1] for b in real]).tolist()
         self.assertEqual(ids, torch.cat([b[-1] for b in generated]).tolist())
         self.seen.append((ids, torch.rand(1).item(), np.random.rand()))
-        kid = 1 / len(ids)
+        kid = (4 - len(self.seen)) / len(ids)
         return dict(FID=2.5, KID=kid * 100, KID_raw=kid)
 
-    def test_subset_resume_full_and_no_previews(self):
+    def test_full_resume_and_final_preview(self):
         history = []
         rng = torch.get_rng_state()
         numpy_rng = np.random.get_state()
         with patch('networks.model.get_dataset', return_value=self.data), \
                 patch('networks.model.calculate_kid_fid', self.score):
             self.model.evaluate_epoch(1, history)
+            self.assertFalse(list(self.root.rglob("*.png")))
             self.model.save('resume', 1, eval_history=history)
             restored = self.model.load(self.root / 'ckpts/resume.pth')
             history = restored['eval_history']
@@ -49,17 +50,23 @@ class EpochEvaluationTests(unittest.TestCase):
             self.model.log_root.mkdir()
             for epoch in (2, 3):
                 self.model.evaluate_epoch(epoch, history)
+                self.assertEqual(len(list(self.root.rglob("*.png"))), int(epoch == 3))
                 with (self.model.log_root / 'eval_history.csv').open(newline='') as f:
                     rows = list(csv.DictReader(f))
                 self.assertEqual(len(rows), epoch)
         self.assertEqual(self.seen[0], self.seen[1])
-        self.assertEqual(len(set(self.seen[0][0])), 5)
+        self.assertEqual(len(set(self.seen[0][0])), 11)
         self.assertEqual(self.seen[2][0], list(range(11)))
-        self.assertEqual([r['scope'] for r in rows], ['subset', 'subset', 'full'])
-        self.assertEqual([r['samples'] for r in rows], ['5', '5', '11'])
+        self.assertEqual([r['scope'] for r in rows], ['full'] * 3)
+        self.assertEqual([r['samples'] for r in rows], ['11'] * 3)
         self.assertAlmostEqual(float(rows[-1]['KID_raw']), 1 / 11)
-        self.assertEqual(list(self.root.rglob('*.png')), [])
-        self.assertFalse((self.model.log_root / 'ckpts/best.pth').exists())
+        from PIL import Image
+        with Image.open(self.model.log_root / 'imgs/final_generated.png') as preview:
+            self.assertEqual(preview.height, 30 + 5 * 74)
+        best = self.model.load(self.model.log_root / 'ckpts/best.pth')
+        self.assertEqual(best['evaluation']['epoch'], 3)
+        self.assertEqual(self.model._best_full_kid(
+            [dict(scope='subset', samples=11, seed=self.model.opt.seed, KID=0)], 11), float('inf'))
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
         np.testing.assert_equal(numpy_rng, np.random.get_state())
 

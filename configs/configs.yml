@@ -38,7 +38,7 @@ training:
 
 
 valid:
-  epoch_samples: 4096  # Fixed subset before the final full evaluation
+  num_previews: 12  # Generated samples shown after the last epoch
   dset_name: 'spisgan_iam'
   dset_split: 'test'
   batch_size: 8

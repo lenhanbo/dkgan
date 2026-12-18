@@ -8,7 +8,6 @@ from itertools import chain
 import matplotlib.pyplot as plt
 import numpy as np
 from torch.utils.data.dataloader import DataLoader
-from torch.utils.data import Subset
 from torch.nn import CTCLoss, CrossEntropyLoss
 import torch.nn.functional as F
 
@@ -413,7 +412,7 @@ class AdversarialModel(BaseModel):
             ns = np.random.get_state()
             self.save('last', epoch, evaluation=history[-1] if history and history[-1]['epoch'] == epoch else None)
             self.save('resume', epoch, iteration=iter_count, eval_history=history,
-                      best_kid=self._best_subset_kid(history),
+                      best_kid=self._best_full_kid(history, history[-1]['samples']) if history else float('inf'),
                       optimizers={k: v.state_dict() for k, v in self.optimizers.items()},
                       schedulers={k: v.state_dict() for k, v in self.lr_schedulers.items()},
                       rng=torch.get_rng_state(),
@@ -450,17 +449,13 @@ class AdversarialModel(BaseModel):
                 yield fake_imgs, fake_img_lens, content_lbs, content_lb_lens, style_wids.to(device)
 
 
-    def _best_subset_kid(self, history):
-        size = self.opt.valid.get('epoch_samples', 4096)
-        return min((r['KID'] for r in history if r['scope'] == 'subset'
-                    and r['samples'] == size and r['seed'] == self.opt.seed), default=float('inf'))
+    def _best_full_kid(self, history, count):
+        return min((r['KID'] for r in history if r['scope'] == 'full'
+                    and r['samples'] == count and r['seed'] == self.opt.seed), default=float('inf'))
 
     def evaluate_epoch(self, epoch, history):
-        final = epoch == self.opt.training.epochs
-        limit = None if final else self.opt.valid.get('epoch_samples', 4096)
-        if not final and (not isinstance(limit, int) or limit < 3):
-            raise ValueError("valid.epoch_samples must be an integer >= 3")
-        scope = 'full' if final else 'subset'
+        scope = 'full'
+        preview = [] if epoch == self.opt.training.epochs else None
         seed = self.opt.seed
         # Keep reference selection, generator noise and KID sampling reproducible
         # without changing the RNG state used by the next training epoch.
@@ -469,14 +464,13 @@ class AdversarialModel(BaseModel):
             with torch.random.fork_rng():
                 torch.manual_seed(seed)
                 np.random.seed(seed)
-                scores, count = self._validation_scores(True, limit)
+                scores, count = self._validation_scores(True, preview)
         finally:
             np.random.set_state(numpy_state)
 
         metrics = {key: float(value) for key, value in scores.items()}
         row = dict(epoch=epoch, scope=scope, samples=count, seed=seed, **metrics)
-        # Compare only runs that used the same subset, never a full-test score.
-        best = not history or (not final and metrics['KID'] < self._best_subset_kid(history))
+        best = metrics['KID'] < self._best_full_kid(history, count)
         history.append(row)
         path = Path(self.log_root) / 'eval_history.csv'
         tmp = path.with_suffix('.csv.tmp')
@@ -494,11 +488,30 @@ class AdversarialModel(BaseModel):
         if best:
             self.save('best', epoch, evaluation=row, **metrics)
 
+        if preview:
+            from PIL import Image, ImageDraw
+            from evaluation import panel
+            width = max(img.size(-1) for pair in preview for img in pair) * 2 + 20
+            height = preview[0][0].size(-2) * 2 + 10
+            grid = Image.new('RGB', (2 * width, 30 + len(preview) * height), 'white')
+            draw = ImageDraw.Draw(grid)
+            for col, title in enumerate(('Reference / real', 'Generated')):
+                draw.text((col * width + 10, 8), title, fill='black')
+            for row, pair in enumerate(preview):
+                for col, img in enumerate(pair):
+                    pic = panel(img)
+                    grid.paste(pic.resize((2 * pic.width, 2 * pic.height)),
+                               (col * width + 10, 30 + row * height))
+            path = Path(self.log_root) / self.opt.training.sample_dir / 'final_generated.png'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            grid.save(path)
+            self.print(f"Final preview: {path}")
+
     def validate(self, guided=True):
         scores, _ = self._validation_scores(guided, None)
         return scores
 
-    def _validation_scores(self, guided, limit):
+    def _validation_scores(self, guided, preview=None):
         self.set_mode('eval')
         dset_name = self.opt.valid.dset_name if self.opt.valid.dset_name \
                     else self.opt.dataset
@@ -506,12 +519,6 @@ class AdversarialModel(BaseModel):
         source = get_dataset(dset_name.removesuffix('_org'), self.opt.valid.dset_split)
         if len(dset) != len(source):
             raise ValueError("Real and reference datasets must have matching lengths")
-        if limit is not None:
-            if limit >= len(dset):
-                raise ValueError(f"valid.epoch_samples must be smaller than the test set ({len(dset)})")
-            indices = np.random.default_rng(self.opt.seed).choice(len(dset), limit, replace=False)
-            indices = sorted(indices.tolist())
-            dset, source = Subset(dset, indices), Subset(source, indices)
         dloader = DataLoader(
             dset,
             collate_fn=Hdf5Dataset.metric_collect_fn,
@@ -528,6 +535,20 @@ class AdversarialModel(BaseModel):
             num_workers=self.opt.training.get('workers', 2)
         )
         generator = self.image_generator(source_dloader, guided)
+        if preview is not None:
+            # The source loader is sequential. Capture unpadded outputs before Inception.
+            def capture(batches):
+                limit = self.opt.valid.get('num_previews', 12)
+                for batch in batches:
+                    if len(preview) < limit:
+                        images, lengths = batch[:2]
+                        for img, length in zip(images, lengths):
+                            if len(preview) >= limit:
+                                break
+                            ref = source[len(preview)][0]
+                            preview.append((ref, img[..., :int(length)].detach().cpu().clone()))
+                    yield batch
+            generator = capture(generator)
         fid_kid = calculate_kid_fid(self.opt.valid, dloader, generator, self.max_valid_image_width, self.device)
         return fid_kid, len(dset)
 

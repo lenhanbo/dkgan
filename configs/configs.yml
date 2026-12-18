@@ -60,6 +60,7 @@ test:
 
 GenModel:
   local_style: true
+  local_routing: channel
   G_ch: 64
   style_dim: 128
   bottom_width: 4
@@ -120,6 +121,7 @@ OcrModel:
 
 EncModel:
   local_mode: direct
+  split_local: true
   local_style: true
   style_dim: 96
   resolution: 16

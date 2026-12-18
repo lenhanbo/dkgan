@@ -142,6 +142,9 @@ def save_diagnostics(trace, output):
     for stage in ('block1', 'block2', 'block3'):
         item = trace[stage]
         maps[stage] = item['routing'][0].cpu().numpy()
+        if 'channel_gate' in item:
+            for key in ('channel_gate', 'filters'):
+                maps[stage + '_' + key] = item[key][0].cpu().numpy()
         stats[stage] = {'scale': float(item['scale']), 'ratio': float(item['ratio'][0]),
                         'kernel_cosine': cosine(item['kernels'])}
     np.savez_compressed(output / 'maps.npz', **maps)

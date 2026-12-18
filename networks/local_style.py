@@ -21,11 +21,12 @@ class SpatialTokens(NamedTuple):
 
 
 class LocalStyleEncoder(nn.Module):
-    def __init__(self, dim=256, tokens=4, heads=4, mode='competitive'):
+    def __init__(self, dim=256, tokens=4, heads=4, mode='competitive', split_local=False):
         super().__init__()
         if mode not in ('direct', 'competitive'):
             raise ValueError(f'Unknown local_mode: {mode}')
         self.mode = mode
+        self.split_local = split_local
         if mode == 'competitive' and tokens < 1:
             raise ValueError("local_tokens must be positive")
         self.norm1 = nn.LayerNorm(dim)
@@ -40,14 +41,14 @@ class LocalStyleEncoder(nn.Module):
 
     def forward(self, features, image_lengths, trace=None):
         b, d, h, w = features.shape
-        # Two horizontally padded pools, then one unpadded pool. The global
-        # head has another stride-2 conv and its shorter mask cannot be reused.
+        # Both paths use two padded pools. Only the original path uses pool 3.
         widths = image_lengths.long().to(features.device)
         # calculate width after cnn backbone
         for _ in range(2):
             widths = (widths + 3) // 2
-        widths = ((widths - 1) // 2).clamp(1, w)
-        # attetion mask
+        if not self.split_local:
+            widths = (widths - 1) // 2
+        widths = widths.clamp(1, w)
         valid = torch.arange(w, device=features.device)[None, :] < widths[:, None]
         valid = valid[:, None].expand(-1, h, -1).reshape(b, -1)
         x = features.flatten(2).transpose(1, 2)
@@ -97,7 +98,61 @@ def routed_depthwise(z, kernels, routing):
     return delta
 
 
+class ChannelModulation(nn.Module):
+    """One reference-conditioned filter per channel, shared by all pixels."""
+    before_cbn = True
+
+    def __init__(self, channels, hidden=128):
+        super().__init__()
+        self.kernel = nn.Sequential(nn.Linear(channels, hidden), nn.SiLU(),
+                                    nn.Linear(hidden, channels * 9))
+        self.token_scores = nn.Linear(channels, channels, bias=False)
+        self.scale = nn.Parameter(torch.tensor(0.01))
+        self.gate = nn.Sequential(nn.Linear(channels, channels // 4), nn.SiLU(),
+                                  nn.Linear(channels // 4, channels), nn.Sigmoid())
+        self.pointwise = nn.Conv2d(channels, channels, 1, bias=False)
+        # Start close to the unconditioned path, which shares the following CBN.
+        nn.init.dirac_(self.pointwise.weight)
+        nn.init.normal_(self.gate[2].weight, std=0.01)
+        nn.init.zeros_(self.gate[2].bias)
+
+    def forward(self, content, tokens, valid=None, trace=None):
+        b, c, h, w = content.shape
+        mask = None
+        if isinstance(tokens, SpatialTokens):
+            tokens, mask = tokens
+        logits = self.token_scores(tokens)  # B,N,C
+        if mask is not None:
+            logits = logits.masked_fill(~mask.unsqueeze(-1), -torch.inf)
+        weights = logits.softmax(dim=1)
+        kernels = self.kernel(tokens).reshape(b, -1, c, 3, 3)
+        delta = (weights[..., None, None] * kernels).sum(1)
+        # Parameterize each filter as identity + learned offsets.
+        filters = self.scale * delta + F.pad(delta.new_ones(1, 1, 1, 1), (1, 1, 1, 1))
+        if valid is None:
+            pooled = content.mean((2, 3))
+        else:
+            content = content * valid
+            count = valid.expand(-1, 1, h, w).sum((2, 3)).clamp_min(1)
+            pooled = (content.float().sum((2, 3)) / count).to(content.dtype)
+        filtered = F.conv2d(content.reshape(1, b*c, h, w),
+                            filters.reshape(b*c, 1, 3, 3), padding=1, groups=b*c)
+        gate = 2 * self.gate(pooled)
+        out = self.pointwise(filtered.reshape(b, c, h, w) * gate[:, :, None, None])
+        if valid is not None:
+            out = out * valid
+        if trace is not None:
+            trace.update(routing=weights.detach(), kernels=kernels.detach(),
+                         filters=filters.detach(), channel_gate=gate.detach(),
+                         scale=self.scale.detach().clone(),
+                         ratio=(out.detach()-content.detach()).flatten(1).norm(dim=1) /
+                         content.detach().flatten(1).norm(dim=1).clamp_min(1e-8))
+        return out
+
+
 class LocalModulation(nn.Module):
+    before_cbn = False
+
     def __init__(self, channels, hidden=128, match_dim=32):
         super().__init__()
         self.kernel = nn.Sequential(nn.Linear(channels, hidden), nn.SiLU(),

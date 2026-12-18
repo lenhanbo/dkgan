@@ -433,10 +433,12 @@ class GBlock(nn.Module):
             h = self.upsample(h)
             x = self.upsample(x)
         content = self.conv1(h)
+        if local_tokens is not None and self.local.before_cbn:
+            content = self.local(content, local_tokens, valid=out_valid, trace=trace)
         h = self.activation(self.bn2(content, y, valid=out_valid))
         if out_valid is not None:
             h = h * out_valid
-        if local_tokens is not None:
+        if local_tokens is not None and not self.local.before_cbn:
             h = self.local(content, h, local_tokens, trace)
             if out_valid is not None:
                 h = h * out_valid

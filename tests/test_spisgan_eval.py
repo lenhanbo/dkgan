@@ -24,6 +24,13 @@ def reference_preprocessing(images, widths):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_black_ink_white_paper_and_padding(self):
+        # The last valid black pixel must survive next to the -1 padding.
+        image = torch.tensor([[[[1., 0., -1., -1.]]]])
+        actual = prepare_spisgan_images(image, torch.tensor([3]))
+        expected = torch.tensor([1., 0.5, 0., 1.]).expand(1, 3, 1, 4)
+        self.assertTrue(torch.equal(actual, expected))
+
     def test_preprocessing(self):
         rng = torch.Generator().manual_seed(42)
         for h in (32, 64):

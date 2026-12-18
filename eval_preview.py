@@ -3,6 +3,8 @@ import argparse
 import os
 from pathlib import Path
 
+import torch
+
 from evaluation import evaluate
 from lib.utils import yaml2config
 from networks import get_model
@@ -12,6 +14,15 @@ def load_model(config, checkpoint, device=None):
     cfg = yaml2config(config)
     if device:
         cfg.device = device
+    if cfg.GenModel.get('local_style', False):
+        # Older direct checkpoints used spatial routing after the second CBN.
+        state = torch.load(checkpoint, map_location='meta', weights_only=True)
+        keys = state['Generator']
+        cfg.EncModel.split_local = any(k.startswith('local_backbone.') for k in state['StyleEncoder'])
+        if 'blocks.0.0.local.query.weight' in keys:
+            cfg.GenModel.local_routing = 'spatial'
+        elif 'blocks.0.0.local.token_scores.weight' in keys:
+            cfg.GenModel.local_routing = 'channel'
     model = get_model(cfg.model)(cfg)
     model.load(checkpoint)
     model.set_mode('eval')

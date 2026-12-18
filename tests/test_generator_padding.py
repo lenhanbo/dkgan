@@ -13,7 +13,7 @@ HAS_LOCAL = 'local_style' in inspect.signature(Generator).parameters
 
 
 def generator(local=False):
-    opts = dict(local_style=True) if local else {}
+    opts = dict(local_style=True, local_routing=local) if local else {}
     return Generator(G_shared=False, style_dim=128, resolution=32, G_ch=64,
                      first_layer=True, one_hot=True, n_class=81, input_nc=1,
                      bn_linear='SN', init='N02', **opts)
@@ -76,7 +76,9 @@ class PaddingTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_LOCAL, 'DKGAN only')
     def test_dkgan(self):
-        self._run_case(True)
+        for routing in ('channel', 'spatial'):
+            with self.subTest(routing=routing):
+                self._run_case(routing)
 
     @torch.no_grad()
     def test_reference_padding(self):

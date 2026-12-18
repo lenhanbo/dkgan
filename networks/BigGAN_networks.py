@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import BigGAN_layers as layers
-from .local_style import LocalModulation
+from .local_style import ChannelModulation, LocalModulation
 from networks.utils import init_weights, _len2mask, make_one_hot
 
 # Architectures for G
@@ -38,7 +38,8 @@ class Generator(nn.Module):
                  G_activation=nn.ReLU(inplace=False),
                  BN_eps=1e-5, SN_eps=1e-12, G_fp16=False,
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
-                 one_hot=False, first_layer=False, one_hot_k=1, local_style=False):
+                 one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
+                 local_routing='spatial'):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -237,8 +238,11 @@ class Generator(nn.Module):
         if local_style:
             if self.arch['out_channels'] != [128, 64, 64]:
                 raise ValueError("DKGAN expects HiGAN G_ch=64 and resolution=32")
+            modules = {'channel': ChannelModulation, 'spatial': LocalModulation}
+            if local_routing not in modules:
+                raise ValueError(f'Unknown local_routing: {local_routing}')
             for stage, channels in zip(self.blocks, self.arch['out_channels']):
-                stage[0].local = LocalModulation(channels)
+                stage[0].local = modules[local_routing](channels)
 
     # Note on this forward function: we pass in a y vector which has
     # already been passed through G.shared to enable easy class-wise

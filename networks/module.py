@@ -9,12 +9,14 @@ class StyleEncoder(nn.Module):
     # style_dim: 96  resolution: 32  max_dim: 512  in_channel: 1  init: 'N02'  SN_param: false
     def __init__(self, style_dim=32, resolution=16, max_dim=256, in_channel=1, init='N02',
                  SN_param=False, norm='none', share_wid=True, local_style=False, local_tokens=4,
-                 local_mode='competitive'):
+                 local_mode='competitive', split_local=False):
 
         super(StyleEncoder, self).__init__()
         self.reduce_len_scale = 16
         self.share_wid = share_wid
         self.style_dim = style_dim
+        if split_local and not (share_wid and local_style and resolution == 16 and max_dim == 256):
+            raise ValueError("split_local requires local_style, share_wid and the 16-to-256 HiGAN backbone")
 
         ######################################
         # Construct Backbone
@@ -32,19 +34,28 @@ class StyleEncoder(nn.Module):
             cnn_f += [nn.ReflectionPad2d(1)]
             cnn_f += [nn.MaxPool2d(kernel_size=3, stride=2)]
             nf = min([nf_out, max_dim])
+            if i == 0:
+                self.stem_end = len(cnn_f)
 
         df = nf
         for i in range(1):
             df_out = min([int(df * 2), max_dim])
             cnn_f += [ActFirstResBlock(df, df, None, 'lrelu', norm, sn=SN_param)]
             cnn_f += [ActFirstResBlock(df, df_out, None, 'lrelu', norm, sn=SN_param)]
+            local_end = len(cnn_f)
             cnn_f += [nn.MaxPool2d(kernel_size=3, stride=2)]
             df = min([df_out, max_dim])
 
         df_out = min([int(df * 2), max_dim])
         cnn_f += [ActFirstResBlock(df, df, None, 'lrelu', norm, sn=SN_param)]
         cnn_f += [ActFirstResBlock(df, df_out, None, 'lrelu', norm, sn=SN_param)]
-        self.cnn_backbone = nn.Sequential(*cnn_f)
+        self.local_backbone = None
+        if split_local:
+            # W owns the shared stem and global path. Reuse the independent
+            # E layers after pool 1, skipping pool 3 and the extra 128 block.
+            self.local_backbone = nn.Sequential(*cnn_f[self.stem_end:local_end], cnn_f[-1])
+        else:
+            self.cnn_backbone = nn.Sequential(*cnn_f)
         # df_out = max_dim
         # df = max_dim // 2
         ######################################
@@ -69,14 +80,22 @@ class StyleEncoder(nn.Module):
         torch.nn.init.constant_(self.logvar.weight.data, 0.)
         torch.nn.init.constant_(self.logvar.bias.data, -10.)
 
-        self.local = LocalStyleEncoder(tokens=local_tokens, mode=local_mode) if local_style else None
+        self.local = LocalStyleEncoder(tokens=local_tokens, mode=local_mode,
+                                       split_local=split_local) if local_style else None
 
     def forward(self, img, img_len, wid_cnn_backbone=None, vae_mode=False,
                 return_local=False, trace=None):
         backbone = wid_cnn_backbone if self.share_wid else self.cnn_backbone
+        def encode(images):
+            if return_local and self.local_backbone is not None:
+                stem = backbone[:self.stem_end](images)
+                global_features = backbone[self.stem_end:](stem)
+                return self.local_backbone(stem), self.cnn_wid(global_features)
+            features = backbone(images)
+            return features, self.cnn_wid(features)
+
         if self.training:
-            feat = backbone(img)
-            out_e = self.cnn_wid(feat)
+            feat, out_e = encode(img)
         else:
             # Reflection padding must see the actual right edge of each reference.
             # Group equal widths so both backbone and style head run before padding.
@@ -84,14 +103,13 @@ class StyleEncoder(nn.Module):
             for index, width in enumerate(img_len.tolist()):
                 groups.setdefault(int(width), []).append(index)
             if len(groups) == 1:
-                feat = backbone(img[..., :next(iter(groups))])
-                out_e = self.cnn_wid(feat)
+                feat, out_e = encode(img[..., :next(iter(groups))])
             else:
                 features, heads, order = [], [], []
                 for width, indices in groups.items():
-                    part = backbone(img[indices, ..., :width])
+                    part, head = encode(img[indices, ..., :width])
                     features.append(part)
-                    heads.append(self.cnn_wid(part))
+                    heads.append(head)
                     order.extend(indices)
                 restore = torch.tensor(order, device=img.device).argsort()
 

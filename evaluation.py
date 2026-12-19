@@ -1,6 +1,8 @@
 """Reproducible paired one-shot evaluation for IAM, with uncropped previews."""
 import csv
+import io
 import json
+import zipfile
 import math
 from collections import defaultdict
 from pathlib import Path
@@ -77,6 +79,46 @@ def generate_batches(model, dataset, pairs, size, seed, local):
 def panel(image):
     pixels = ((image.detach().cpu().squeeze(0) + 1) * 127.5).round().clamp(0, 255).byte()
     return Image.fromarray(pixels.numpy()).convert('RGB')
+
+
+def save_test_archive(model, source, batches, folder, best, preview):
+    """Stream valid-width grayscale PNGs, indexed by the original test record."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / 'best_test.zip'
+    tmp = path.with_suffix('.zip.tmp')
+    manifest = io.StringIO(newline='')
+    writer = csv.writer(manifest)
+    writer.writerow(['filename', 'test_index', 'writer_id', 'text', 'width'])
+    limit = model.opt.valid.get('num_previews', 12)
+    count = 0
+    try:
+        with zipfile.ZipFile(tmp, 'w') as archive:
+            for images, widths, labels, lengths, writers in batches:
+                indices = list(range(count, count + len(images)))
+                if model.opt.training.sort_input:
+                    # Invert Hdf5Dataset.sort_collect_fn's within-batch permutation.
+                    sizes = [source[i][0].size(-1) for i in indices]
+                    indices = [indices[j] for j in np.argsort(sizes)[::-1]]
+                for i, img, width, label, length, wid in zip(
+                        indices, images.cpu(), widths.tolist(), labels.cpu(), lengths.tolist(), writers.tolist()):
+                    img = img[..., :width]
+                    filename = f'generated/{i:06d}.png'
+                    with archive.open(filename, 'w') as stream:
+                        panel(img).convert('L').save(stream, format='PNG')
+                    text = model.label_converter.decode(label[:length], raw=True)
+                    writer_id = int(source.wids[i]) if hasattr(source, 'wids') else wid
+                    writer.writerow([filename, i, writer_id, text, width])
+                    if len(preview) < limit:
+                        preview.append((source[i][0], img.clone()))
+                    count += 1
+            if count != len(source):
+                raise ValueError(f'Expected {len(source)} test images, generated {count}')
+            archive.writestr('manifest.csv', manifest.getvalue())
+            archive.writestr('metrics.json', json.dumps(best, indent=2))
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
 
 
 @torch.no_grad()

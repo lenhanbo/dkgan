@@ -22,7 +22,7 @@ python train.py --data-root data/spisgan --output runs/dkgan
 python train.py --config configs/higan_spisgan.yml --data-root data/spisgan --output runs/higan
 ```
 
-Mỗi epoch tính FID/KID trên toàn bộ tập test. Epoch cuối lưu ảnh thật và ảnh sinh cùng nội dung vào `imgs/final_generated.png` từ chính lượt đánh giá đó. `valid.num_previews` chỉ giới hạn số cặp ảnh hiển thị. Chế độ thử nhanh `--max-steps` tắt đánh giá tự động.
+Mỗi epoch tính FID/KID trên toàn bộ tập test. Sau khi lưu `last.pth` và `resume.pth` ở epoch cuối, chương trình nạp `best.pth` (KID thấp nhất) và xuất `imgs/best_test.zip`. ZIP chứa một PNG cho mỗi mẫu test trong `generated/`, bảng `manifest.csv` và điểm của epoch được chọn trong `metrics.json`. Ảnh dùng chính nội dung của reference. `valid.num_previews` chỉ giới hạn số cặp trong `imgs/final_generated.png`. Khi resume, giữ `best.pth` cùng thư mục với `resume.pth`. Chế độ `--max-steps` tắt đánh giá và xuất ảnh.
 
 Sau mỗi lần đánh giá, `eval_history.csv` trong thư mục chạy lưu epoch, phạm vi (`full`), số ảnh, seed, FID, KID (×100) và KID_raw. `resume.pth` mang theo lịch sử này khi đổi phiên Kaggle. Checkpoint cũ chưa có lịch sử chỉ ghi từ epoch tiếp theo.
 

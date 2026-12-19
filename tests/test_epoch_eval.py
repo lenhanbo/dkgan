@@ -1,5 +1,8 @@
 """Exercise the training evaluation path without downloading IAM or Inception."""
 import csv
+import io
+import json
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -50,7 +53,9 @@ class EpochEvaluationTests(unittest.TestCase):
             self.model.log_root.mkdir()
             for epoch in (2, 3):
                 self.model.evaluate_epoch(epoch, history)
-                self.assertEqual(len(list(self.root.rglob("*.png"))), int(epoch == 3))
+                self.assertFalse(list(self.root.rglob("*.png")))
+                if epoch == 3:
+                    self.model.export_best_test(history)
                 with (self.model.log_root / 'eval_history.csv').open(newline='') as f:
                     rows = list(csv.DictReader(f))
                 self.assertEqual(len(rows), epoch)
@@ -77,3 +82,45 @@ class EpochEvaluationTests(unittest.TestCase):
             self.model.evaluate_epoch(1, [])
             self.assertEqual(self.model.validate()['FID'], 2.5)
         self.assertEqual([s[0] for s in self.seen], [list(range(11))] * 2)
+
+    def test_export_earlier_best_without_previews(self):
+        self.model.opt.valid.num_previews = 0
+        self.model.models.G = torch.nn.Linear(1, 1, bias=False)
+        history = []
+        samples = []
+
+        def generate(loader, guided):
+            pixels = []
+            for images, widths, labels, lengths, writers in loader:
+                widths = torch.arange(len(images)) + 12
+                imgs = torch.rand_like(images) * 0.2 + self.model.models.G.weight.item()
+                pixels.extend([img[..., :w] for img, w in zip(imgs, widths)])
+                yield imgs, widths, labels, lengths, writers
+            samples.append(pixels)
+
+        self.model.image_generator = generate
+        def score(*args):
+            row = self.score(*args)
+            row['KID'] = len(self.seen)
+            return row
+
+        with patch('networks.model.get_dataset', return_value=self.data), \
+                patch('networks.model.calculate_kid_fid', score):
+            for epoch in (1, 2, 3):
+                self.model.models.G.weight.data.fill_(epoch / 5)
+                self.model.evaluate_epoch(epoch, history)
+                self.assertFalse(list(self.root.rglob('*.zip')))
+            self.model.save('last', 3)
+            self.model.export_best_test(history)
+        self.assertFalse(list(self.root.rglob('*.png')))
+        from PIL import Image
+        with zipfile.ZipFile(self.root / 'imgs/best_test.zip') as archive:
+            self.assertEqual(json.loads(archive.read('metrics.json'))['epoch'], 1)
+            rows = list(csv.DictReader(io.StringIO(archive.read('manifest.csv').decode())))
+            self.assertEqual([int(r['test_index']) for r in rows], list(range(11)))
+            for i, row in enumerate(rows):
+                with Image.open(io.BytesIO(archive.read(row['filename']))) as image:
+                    expected = ((samples[0][i][0] + 1) * 127.5).round().byte().numpy()
+                    np.testing.assert_array_equal(np.asarray(image), expected)
+        self.assertEqual(self.model.load(self.root / 'ckpts/last.pth')['Epoch'], 3)
+        self.assertAlmostEqual(self.model.models.G.weight.item(), 0.6)

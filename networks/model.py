@@ -234,6 +234,15 @@ class AdversarialModel(BaseModel):
             start = state['Epoch'] + 1
             iter_count = state['iteration']
             history = state.get('eval_history', [])
+            if history and opt.training.get('validate_during_training', True):
+                # Preserve the previous winner across multiple Kaggle sessions.
+                import shutil
+                previous = Path(resume).with_name('best.pth')
+                current = Path(self.log_root) / opt.training.ckpt_dir / 'best.pth'
+                if previous.is_file() and previous.resolve() != current.resolve():
+                    current.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(previous, current.with_suffix('.pth.tmp'))
+                    current.with_suffix('.pth.tmp').replace(current)
             torch.set_rng_state(state['rng'])
             if self.device.type == "cuda" and state.get('cuda_rng') is not None:
                 torch.cuda.set_rng_state(state['cuda_rng'], self.device)
@@ -422,6 +431,8 @@ class AdversarialModel(BaseModel):
             if max_steps and iter_count - first_iteration >= max_steps:
                 break
         self.writer.close()
+        if opt.training.get("validate_during_training", True) and not max_steps:
+            self.export_best_test(history)
 
     def sample_images(self, iteration_done=0):
         from evaluation import save_preview
@@ -455,7 +466,7 @@ class AdversarialModel(BaseModel):
 
     def evaluate_epoch(self, epoch, history):
         scope = 'full'
-        preview = [] if epoch == self.opt.training.epochs else None
+        generation_rng = {}
         seed = self.opt.seed
         # Keep reference selection, generator noise and KID sampling reproducible
         # without changing the RNG state used by the next training epoch.
@@ -464,7 +475,7 @@ class AdversarialModel(BaseModel):
             with torch.random.fork_rng():
                 torch.manual_seed(seed)
                 np.random.seed(seed)
-                scores, count = self._validation_scores(True, preview)
+                scores, count = self._validation_scores(True, generation_rng)
         finally:
             np.random.set_state(numpy_state)
 
@@ -486,7 +497,42 @@ class AdversarialModel(BaseModel):
                 self.writer.add_scalar(f'valid/{scope}/{key}', value, epoch)
 
         if best:
-            self.save('best', epoch, evaluation=row, **metrics)
+            self.save('best', epoch, evaluation=row, generation_rng=generation_rng, **metrics)
+
+    @torch.no_grad()
+    def export_best_test(self, history):
+        """Run only after last/resume have been saved. Leave best loaded for auto_eval."""
+        from evaluation import save_test_archive
+        count = history[-1]['samples']
+        best_kid = self._best_full_kid(history, count)
+        best = next(row for row in history if row['scope'] == 'full'
+                    and row['samples'] == count and row['seed'] == self.opt.seed
+                    and row['KID'] == best_kid)
+        path = Path(self.log_root) / self.opt.training.ckpt_dir / 'best.pth'
+        if not path.exists():
+            raise FileNotFoundError(f"Need best.pth from epoch {best['epoch']} alongside resume.pth: {path}")
+        state = self.load(path)
+        if state.get('evaluation') != best:
+            raise ValueError(f"Checkpoint {path} does not match best evaluation {best}")
+        rng = state.get('generation_rng')
+        del state
+        self.set_mode('eval')
+        name = self.opt.valid.dset_name or self.opt.dataset
+        source = get_dataset(name.removesuffix('_org'), 'test')
+        if len(source) != count or self.opt.valid.dset_split != 'test':
+            raise ValueError('Best evaluation must cover the full test split')
+        loader = self._source_loader(source)
+        folder = Path(self.log_root) / self.opt.training.sample_dir
+        preview = []
+        with torch.random.fork_rng():
+            if rng:
+                torch.set_rng_state(rng['cpu'])
+            else:
+                self.print("Legacy best checkpoint: regenerating with the configured seed")
+                torch.manual_seed(self.opt.seed)
+            archive = save_test_archive(self, source, self.image_generator(loader, True),
+                                        folder, best, preview)
+        self.print(f"Best epoch {best['epoch']} | {count} test images: {archive}")
 
         if preview:
             from PIL import Image, ImageDraw
@@ -508,10 +554,14 @@ class AdversarialModel(BaseModel):
             self.print(f"Final preview: {path}")
 
     def validate(self, guided=True):
-        scores, _ = self._validation_scores(guided, None)
+        scores, _ = self._validation_scores(guided)
         return scores
 
-    def _validation_scores(self, guided, preview=None):
+    def _source_loader(self, source):
+        return DataLoader(source, collate_fn=self.collect_fn, batch_size=self.opt.valid.batch_size,
+                          shuffle=False, num_workers=self.opt.training.get('workers', 2))
+
+    def _validation_scores(self, guided, generation_rng=None):
         self.set_mode('eval')
         dset_name = self.opt.valid.dset_name if self.opt.valid.dset_name \
                     else self.opt.dataset
@@ -526,29 +576,16 @@ class AdversarialModel(BaseModel):
             shuffle=False,
             num_workers=self.opt.training.get('workers', 2)
         )
-        # style images are resized
-        source_dloader = DataLoader(
-            source,
-            collate_fn=self.collect_fn,
-            batch_size=self.opt.valid.batch_size,
-            shuffle=False,
-            num_workers=self.opt.training.get('workers', 2)
-        )
-        generator = self.image_generator(source_dloader, guided)
-        if preview is not None:
-            # The source loader is sequential. Capture unpadded outputs before Inception.
-            def capture(batches):
-                limit = self.opt.valid.get('num_previews', 12)
-                for batch in batches:
-                    if len(preview) < limit:
-                        images, lengths = batch[:2]
-                        for img, length in zip(images, lengths):
-                            if len(preview) >= limit:
-                                break
-                            ref = source[len(preview)][0]
-                            preview.append((ref, img[..., :int(length)].detach().cpu().clone()))
-                    yield batch
-            generator = capture(generator)
+        source_dloader = self._source_loader(source)
+
+        def generate():
+            # Inception construction and the real loader consume RNG first.
+            # Replay from here so export uses the same CPU noise without rerunning FID.
+            if generation_rng is not None:
+                generation_rng['cpu'] = torch.get_rng_state()
+            yield from self.image_generator(source_dloader, guided)
+
+        generator = generate()
         fid_kid = calculate_kid_fid(self.opt.valid, dloader, generator, self.max_valid_image_width, self.device)
         return fid_kid, len(dset)
 

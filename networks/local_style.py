@@ -84,6 +84,39 @@ def depthwise_bank(z, kernels):
     return y.view(b, c, k, h, w).transpose(1, 2)
 
 
+class StyleBasis(nn.Module):
+    """Chen et al., Dynamic Convolution (CVPR 2020), adapted to writer style.
+
+    Mix before convolution. Each channel has its own learned basis, shared
+    across writers. The identity residual keeps the initial filter near delta.
+    """
+    def __init__(self, channels, style_dim, count):
+        super().__init__()
+        self.router = nn.Linear(style_dim, channels * count)
+        self.basis = nn.Parameter(torch.empty(channels, count, 3, 3))
+        nn.init.normal_(self.basis, std=0.1)
+        self.gain = None
+
+    def enable_gain(self):
+        # 2 * sigmoid(0) = 1, so only the learned residual changes over time.
+        self.gain = nn.Linear(self.router.in_features, self.basis.size(0))
+        nn.init.zeros_(self.gain.weight)
+        nn.init.zeros_(self.gain.bias)
+
+    def forward(self, x, style, valid):
+        b, c = x.shape[:2]
+        alpha = self.router(style).reshape(b, c, -1).softmax(-1)
+        kernel = torch.einsum('bck,ckij->bcij', alpha, self.basis)
+        if self.gain is not None:
+            gain = 2 * torch.sigmoid(self.gain(style))
+            kernel = kernel * gain[:, :, None, None]
+        if valid is not None:
+            x = x * valid
+        delta = depthwise_bank(x, kernel.unsqueeze(1)).squeeze(1)
+        out = x + delta
+        return out if valid is None else out * valid
+
+
 def routed_depthwise(z, kernels, routing):
     """Mix reference filters per output pixel without a B,N,C,H,W activation."""
     b, c, h, w = z.shape

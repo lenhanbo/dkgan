@@ -12,8 +12,10 @@ from networks.module import StyleEncoder, WriterIdentifier
 HAS_LOCAL = 'local_style' in inspect.signature(Generator).parameters
 
 
-def generator(local=False):
+def generator(local=False, basis_count=0, basis_gain=False):
     opts = dict(local_style=True, local_routing=local) if local else {}
+    if basis_count:
+        opts.update(basis_count=basis_count, basis_gain=basis_gain)
     return Generator(G_shared=False, style_dim=128, resolution=32, G_ch=64,
                      first_layer=True, one_hot=True, n_class=81, input_nc=1,
                      bn_linear='SN', init='N02', **opts)
@@ -36,8 +38,8 @@ class PaddingTests(unittest.TestCase):
         torch.testing.assert_close(layer.stored_mean, ref.stored_mean)
         torch.testing.assert_close(layer.stored_var, ref.stored_var)
 
-    def _run_case(self, local):
-        g = generator(local)
+    def _run_case(self, local, basis_count=0, basis_gain=False):
+        g = generator(local, basis_count, basis_gain)
         z = torch.randn(3, 128)
         y = torch.randint(1, 79, (3, 10))
         lengths = torch.tensor([6, 1, 10])
@@ -62,6 +64,14 @@ class PaddingTests(unittest.TestCase):
         if local:
             self.assertTrue(torch.isfinite(g.blocks[0][0].local.scale.grad))
 
+        if basis_count:
+            from networks.BigGAN_layers import ccbn
+            self.assertFalse(any(isinstance(m, ccbn) for m in g.modules()))
+            for stage in g.blocks:
+                for layer in (stage[0].basis1, stage[0].basis2):
+                    for param in layer.parameters():
+                        self.assertTrue(torch.isfinite(param.grad).all())
+                        self.assertGreater(param.grad.norm().item(), 0)
         g.eval()
         with torch.no_grad():
             full = g(z, y, lengths, **kwargs(slice(None)))
@@ -70,6 +80,27 @@ class PaddingTests(unittest.TestCase):
                 single = g(z[sl], y[sl, :n], lengths[sl], **kwargs(sl))
                 torch.testing.assert_close(single, full[sl, ..., :16*n], atol=2e-5, rtol=2e-5)
                 self.assertTrue((full[sl, ..., 16*n:] == -1).all())
+
+    def test_basis_no_cbn(self):
+        self._run_case(False, basis_count=8)
+
+    def test_basis_gain_padding(self):
+        self._run_case(False, basis_count=8, basis_gain=True)
+
+    @torch.no_grad()
+    def test_gain_scales_only_channel_residual(self):
+        from networks.local_style import StyleBasis
+        layer = StyleBasis(2, 1, 8)
+        layer.basis.zero_()
+        layer.basis[:, :, 1, 1] = 1
+        x = torch.randn(2, 2, 3, 5)
+        style = torch.tensor([[1.], [-1.]])
+        original = layer(x, style, None)
+        layer.enable_gain()
+        torch.testing.assert_close(layer(x, style, None), original)
+        layer.gain.weight.copy_(torch.tensor([[1.], [-1.]]) * torch.log(torch.tensor(3.)))
+        expected = torch.tensor([[2.5, 1.5], [1.5, 2.5]])
+        torch.testing.assert_close(layer(x, style, None), x * expected[:, :, None, None])
 
     def test_higan(self):
         self._run_case(False)

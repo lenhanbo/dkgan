@@ -426,7 +426,10 @@ class GBlock(nn.Module):
     def forward(self, x, y, local_tokens=None, trace=None, valid=None, out_valid=None):
         # cBN can turn padded zeros into nonzero features. Mask before each
         # spatial convolution, including the optional local depthwise branch.
-        h = self.activation(self.bn1(x, y, valid=valid))
+        h = self.bn1(x, y, valid=valid)
+        if hasattr(self, 'basis1'):
+            h = self.basis1(h, y, valid)
+        h = self.activation(h)
         if valid is not None:
             h = h * valid
         if self.upsample:
@@ -435,7 +438,10 @@ class GBlock(nn.Module):
         content = self.conv1(h)
         if local_tokens is not None and self.local.before_cbn:
             content = self.local(content, local_tokens, valid=out_valid, trace=trace)
-        h = self.activation(self.bn2(content, y, valid=out_valid))
+        h = self.bn2(content, y, valid=out_valid)
+        if hasattr(self, 'basis2'):
+            h = self.basis2(h, y, out_valid)
+        h = self.activation(h)
         if out_valid is not None:
             h = h * out_valid
         if local_tokens is not None and not self.local.before_cbn:

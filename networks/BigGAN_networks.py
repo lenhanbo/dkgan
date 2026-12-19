@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import BigGAN_layers as layers
-from .local_style import ChannelModulation, LocalModulation
+from .local_style import ChannelModulation, LocalModulation, StyleBasis
 from networks.utils import init_weights, _len2mask, make_one_hot
 
 # Architectures for G
@@ -39,7 +39,7 @@ class Generator(nn.Module):
                  BN_eps=1e-5, SN_eps=1e-12, G_fp16=False,
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
                  one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
-                 local_routing='spatial'):
+                 local_routing='spatial', basis_count=0, basis_gain=False):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -130,7 +130,15 @@ class Generator(nn.Module):
                      else self.which_embedding)
         if self.bn_linear=='SN':
             bn_linear = functools.partial(self.which_linear, bias=False)
-        if self.G_shared:
+        if basis_gain and not basis_count:
+            raise ValueError("basis_gain requires basis_count >= 2")
+        if basis_count:
+            if not isinstance(basis_count, int) or basis_count < 2:
+                raise ValueError("basis_count must be zero or an integer >= 2")
+            if local_style or self.G_shared or not self.hier or not first_layer or mybn or cross_replica:
+                raise ValueError("Basis mode requires hierarchical first-layer HiGAN with masked BN and local_style off")
+            self.which_bn = functools.partial(layers.bn, eps=self.BN_eps)
+        elif self.G_shared:
             input_size = self.shared_dim + self.z_chunk_size
         elif self.hier:
             if self.first_layer:
@@ -233,6 +241,18 @@ class Generator(nn.Module):
         # Initialize weights. Optionally skip init for testing.
         if self.init != 'none':
             self = init_weights(self, self.init)
+
+        if basis_count:
+            for stage in self.blocks:
+                block = stage[0]
+                block.basis1 = StyleBasis(block.in_channels, self.z_chunk_size, basis_count)
+                block.basis2 = StyleBasis(block.out_channels, self.z_chunk_size, basis_count)
+
+        if basis_gain:
+            # Keep the same initial basis banks for same-seed ablations.
+            for stage in self.blocks:
+                stage[0].basis1.enable_gain()
+                stage[0].basis2.enable_gain()
 
         self.local_style = local_style
         if local_style:

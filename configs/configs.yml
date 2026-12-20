@@ -9,12 +9,12 @@ char_width: 16
 training:
   dset_split: 'train'
   preview_split: 'train'
-  epochs: 10
+  epochs: 20
   workers: 2
   validate_during_training: true
   auto_eval: false
   lr_policy: 'linear'
-  start_decay_epoch: 5
+  start_decay_epoch: 6
   n_epochs_decay: 5
   batch_size: 16
   eval_batch_size: 6
@@ -26,7 +26,7 @@ training:
   lambda_kl: 0.0001
   # sampling and saving
   sample_iter_val: 0
-  print_iter_val: 20
+  print_iter_val: 100
   sample_dir: 'imgs'
   ckpt_dir: 'ckpts'
   lexicon: './data/english_words.txt'

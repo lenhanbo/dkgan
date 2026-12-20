@@ -10,6 +10,7 @@ training:
   dset_split: 'train'
   preview_split: 'train'
   epochs: 20
+  ctc_warmup_epochs: 3  # Real OCR from epoch 1, generator CTC from epoch 4
   workers: 2
   validate_during_training: true
   auto_eval: false
@@ -60,7 +61,8 @@ test:
 
 GenModel:
   basis_gain: true  # Set false for the original basis-only checkpoint
-  basis_count: 8  # Per-channel depthwise kernels, replaces all GBlock cBN
+  basis_count: 7
+  basis_sizes: [[3, 3], [3, 3], [3, 3], [5, 5], [7, 7], [3, 7], [7, 3]]  # height, width
   local_style: false
   G_ch: 64
   style_dim: 128

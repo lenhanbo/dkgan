@@ -12,10 +12,10 @@ from networks.module import StyleEncoder, WriterIdentifier
 HAS_LOCAL = 'local_style' in inspect.signature(Generator).parameters
 
 
-def generator(local=False, basis_count=0, basis_gain=False):
+def generator(local=False, basis_count=0, basis_gain=False, basis_sizes=None):
     opts = dict(local_style=True, local_routing=local) if local else {}
     if basis_count:
-        opts.update(basis_count=basis_count, basis_gain=basis_gain)
+        opts.update(basis_count=basis_count, basis_gain=basis_gain, basis_sizes=basis_sizes)
     return Generator(G_shared=False, style_dim=128, resolution=32, G_ch=64,
                      first_layer=True, one_hot=True, n_class=81, input_nc=1,
                      bn_linear='SN', init='N02', **opts)
@@ -38,8 +38,8 @@ class PaddingTests(unittest.TestCase):
         torch.testing.assert_close(layer.stored_mean, ref.stored_mean)
         torch.testing.assert_close(layer.stored_var, ref.stored_var)
 
-    def _run_case(self, local, basis_count=0, basis_gain=False):
-        g = generator(local, basis_count, basis_gain)
+    def _run_case(self, local, basis_count=0, basis_gain=False, basis_sizes=None):
+        g = generator(local, basis_count, basis_gain, basis_sizes)
         z = torch.randn(3, 128)
         y = torch.randint(1, 79, (3, 10))
         lengths = torch.tensor([6, 1, 10])
@@ -80,6 +80,32 @@ class PaddingTests(unittest.TestCase):
                 single = g(z[sl], y[sl, :n], lengths[sl], **kwargs(sl))
                 torch.testing.assert_close(single, full[sl, ..., :16*n], atol=2e-5, rtol=2e-5)
                 self.assertTrue((full[sl, ..., 16*n:] == -1).all())
+
+    def test_mixed_basis_padding_and_gradients(self):
+        from lib.utils import yaml2config
+        cfg = yaml2config('configs/higan_basis.yml').GenModel
+        self.assertEqual(cfg.basis_sizes, [[3, 3]] * 3 + [[5, 5], [7, 7], [3, 7], [7, 3]])
+        self._run_case(False, cfg.basis_count, cfg.basis_gain, cfg.basis_sizes)
+
+    def test_mixed_basis_matches_seven_independent_convolutions(self):
+        from networks.local_style import StyleBasis
+        sizes = [(3, 3)] * 3 + [(5, 5), (7, 7), (3, 7), (7, 3)]
+        layer = StyleBasis(3, 4, 7, sizes)
+        layer.enable_gain()
+        self.assertEqual(layer.basis.shape, (3, 143))
+        x, style = torch.randn(2, 3, 8, 13), torch.randn(2, 4)
+        alpha = layer.router(style).view(2, 3, 7).softmax(-1)
+        expected = x
+        start = 0
+        for i, (h, w) in enumerate(sizes):
+            kernel = layer.basis[:, start:start+h*w].reshape(3, 1, h, w)
+            response = F.conv2d(x, kernel, padding=(h//2, w//2), groups=3)
+            expected = expected + alpha[:, :, i, None, None] * response
+            start += h*w
+        actual = layer(x, style, None)
+        torch.testing.assert_close(actual, expected)
+        actual.square().mean().backward()
+        self.assertTrue(torch.all(layer.basis.grad.abs() > 0))
 
     def test_basis_no_cbn(self):
         self._run_case(False, basis_count=8)

@@ -79,9 +79,28 @@ def depthwise_bank(z, kernels):
     b, c, h, w = z.shape
     k = kernels.size(1)
     # Group by example and input channel. K filters belong to each group.
-    weight = kernels.transpose(1, 2).reshape(b * c * k, 1, 3, 3)
-    y = F.conv2d(z.reshape(1, b * c, h, w), weight, padding=1, groups=b * c)
+    kh, kw = kernels.shape[-2:]
+    weight = kernels.transpose(1, 2).reshape(b * c * k, 1, kh, kw)
+    y = F.conv2d(z.reshape(1, b * c, h, w), weight, padding=(kh // 2, kw // 2), groups=b * c)
     return y.view(b, c, k, h, w).transpose(1, 2)
+
+
+def configure_basis_checkpoint(cfg, checkpoint):
+    """Keep old uniform basis runs loadable for evaluation and optimizer resume."""
+    if not cfg.GenModel.get('basis_count'):
+        return
+    weights = torch.load(checkpoint, map_location='meta', weights_only=True)['Generator']
+    prefix = 'blocks.0.0.basis1.'
+    bank = weights.get(prefix + 'basis')
+    if bank is None:
+        raise ValueError("Expected a HiGAN basis checkpoint")
+    if bank.ndim == 4:
+        cfg.GenModel.pop('basis_sizes', None)
+        cfg.GenModel.basis_count = bank.size(1)
+        print(f"Using checkpoint architecture: {bank.size(1)} uniform 3x3 kernels per channel")
+    elif not cfg.GenModel.get('basis_sizes'):
+        raise ValueError("Mixed basis checkpoint requires its training config with basis_sizes")
+    cfg.GenModel.basis_gain = prefix + 'gain.weight' in weights
 
 
 class StyleBasis(nn.Module):
@@ -90,12 +109,38 @@ class StyleBasis(nn.Module):
     Mix before convolution. Each channel has its own learned basis, shared
     across writers. The identity residual keeps the initial filter near delta.
     """
-    def __init__(self, channels, style_dim, count):
+    def __init__(self, channels, style_dim, count, sizes=None):
         super().__init__()
         self.router = nn.Linear(style_dim, channels * count)
-        self.basis = nn.Parameter(torch.empty(channels, count, 3, 3))
-        nn.init.normal_(self.basis, std=0.1)
         self.gain = None
+        self.sizes = None
+        if sizes is None:
+            # Preserve the original uniform 3x3 checkpoint layout.
+            self.basis = nn.Parameter(torch.empty(channels, count, 3, 3))
+            nn.init.normal_(self.basis, std=0.1)
+        else:
+            self.sizes = tuple(tuple(size) for size in sizes)
+            if len(self.sizes) != count or any(len(s) != 2 or any(
+                    type(d) is not int or d < 1 or d % 2 == 0 for d in s) for s in self.sizes):
+                raise ValueError("Expected one positive odd (height, width) per basis kernel")
+            # Store only active taps. Padded borders can never become trainable.
+            self.areas = tuple(h * w for h, w in self.sizes)
+            self.basis = nn.Parameter(torch.empty(channels, sum(self.areas)))
+            height, width = map(max, zip(*self.sizes))
+            self.pads = []
+            with torch.no_grad():
+                for (h, w), taps in zip(self.sizes, self.basis.split(self.areas, dim=1)):
+                    dy, dx = (height - h) // 2, (width - w) // 2
+                    self.pads.append((dx, dx, dy, dy))
+                    # Match the expected squared norm of the old 3x3 kernels.
+                    nn.init.normal_(taps, std=0.3 / math.sqrt(h * w))
+
+    def kernel_bank(self):
+        if self.sizes is None:
+            return self.basis
+        parts = self.basis.split(self.areas, dim=1)
+        return torch.stack([F.pad(taps.reshape(-1, h, w), pad)
+                            for taps, (h, w), pad in zip(parts, self.sizes, self.pads)], dim=1)
 
     def enable_gain(self):
         # 2 * sigmoid(0) = 1, so only the learned residual changes over time.
@@ -106,7 +151,7 @@ class StyleBasis(nn.Module):
     def forward(self, x, style, valid):
         b, c = x.shape[:2]
         alpha = self.router(style).reshape(b, c, -1).softmax(-1)
-        kernel = torch.einsum('bck,ckij->bcij', alpha, self.basis)
+        kernel = torch.einsum('bck,ckij->bcij', alpha, self.kernel_bank())
         if self.gain is not None:
             gain = 2 * torch.sigmoid(self.gain(style))
             kernel = kernel * gain[:, :, None, None]

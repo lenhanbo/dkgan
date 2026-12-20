@@ -8,12 +8,14 @@ import torch
 from evaluation import evaluate
 from lib.utils import yaml2config
 from networks import get_model
+from networks.local_style import configure_basis_checkpoint
 
 
 def load_model(config, checkpoint, device=None):
     cfg = yaml2config(config)
     if device:
         cfg.device = device
+    configure_basis_checkpoint(cfg, checkpoint)
     if cfg.GenModel.get('local_style', False):
         # Older direct checkpoints used spatial routing after the second CBN.
         state = torch.load(checkpoint, map_location='meta', weights_only=True)

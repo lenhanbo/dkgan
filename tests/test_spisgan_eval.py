@@ -24,6 +24,16 @@ def reference_preprocessing(images, widths):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_metric_adapter_preserves_upstream_scores(self):
+        from unittest.mock import patch
+        from fid_kid import calculate_kid_fid
+        with patch('fid_kid.fid_kid.calculate_kid_fid', return_value={'FID': 12.5, 'KID': 0.57}) as original:
+            scores = calculate_kid_fid(None, [], [], None, 'cpu')
+            original.assert_called_once_with(None, [], [], None, 'cpu')
+            self.assertEqual(scores['FID'], 12.5)
+            self.assertEqual(scores['KID'], 0.57)
+            self.assertAlmostEqual(scores['KID_raw'], 0.0057)
+
     def test_black_ink_white_paper_and_padding(self):
         # The last valid black pixel must survive next to the -1 padding.
         image = torch.tensor([[[[1., 0., -1., -1.]]]])

@@ -78,6 +78,9 @@ class EpochEvaluationTests(unittest.TestCase):
         from PIL import Image
         with Image.open(self.model.log_root / 'imgs/final_generated.png') as preview:
             self.assertEqual(preview.size, (3 * 286, 40 + 5 * 100))
+        with Image.open(self.model.log_root / 'imgs/replication.png') as replication:
+            self.assertEqual(replication.size, (2 * 286, 40 + 5 * 100))
+            self.assertEqual(replication.getpixel((298, 70)), (128, 128, 128))
         with zipfile.ZipFile(self.model.log_root / 'imgs/best_comparisons.zip') as archive:
             pairs = list(csv.DictReader(io.StringIO(archive.read('pairs.csv').decode())))
             self.assertEqual(sorted(int(p['target_index']) for p in pairs), list(range(11)))

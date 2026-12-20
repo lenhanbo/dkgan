@@ -12,7 +12,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 from torch.utils.data import DataLoader, Subset
 
-from fid_kid.fid_kid_pad import calculate_kid_fid
+from fid_kid import calculate_kid_fid
 from lib.datasets import Hdf5Dataset, get_dataset
 
 
@@ -100,6 +100,36 @@ def comparison_pairs(dataset, seed):
     return first + rest
 
 
+def comparison_grid(page, titles):
+    font = ImageFont.truetype(str(Path(__file__).parent / 'font/arial.ttf'), 16)
+    col = max(286, 24 + 2 * max(pic.width for _, pics in page for pic in pics))
+    canvas = Image.new('RGB', (len(titles)*col, 40 + 100*len(page)), 'white')
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((0, 0, canvas.width, 39), fill='#19354b')
+    for j, title in enumerate(titles):
+        draw.text((j*col+12, 10), title, font=font, fill='white')
+    for k, (caption, pics) in enumerate(page):
+        top = 40 + k*100
+        draw.rectangle((0, top, canvas.width, top+26), fill='#edf3f6')
+        draw.text((12, top+3), caption, font=font, fill='#19354b')
+        for j, pic in enumerate(pics):
+            canvas.paste(pic.resize((2*pic.width, 2*pic.height), Image.Resampling.NEAREST),
+                         (j*col+12, top+30))
+    return canvas
+
+
+def save_replication_preview(dataset, folder, epoch, pairs):
+    """Use the exact exported replication PNGs for the cross-content page's targets."""
+    page = []
+    with zipfile.ZipFile(folder / 'best_test.zip') as archive:
+        for _, i in pairs:
+            with archive.open(f'generated/{i:06d}.png') as f, Image.open(f) as img:
+                page.append((f'Writer {int(dataset.wids[i])}    {transcript(dataset, i)}    #{i}',
+                             [panel(dataset[i][0]), img.convert('RGB')]))
+    canvas = comparison_grid(page, ('Reference = Ground truth', f'Replication  |  Epoch {epoch}'))
+    canvas.save(folder / 'replication.png')
+
+
 @torch.no_grad()
 def save_best_comparisons(model, dataset, folder, epoch, rows):
     """Generate from a different word by the same writer, independently of FID/KID."""
@@ -116,7 +146,6 @@ def save_best_comparisons(model, dataset, folder, epoch, rows):
     csvout = csv.writer(manifest)
     csvout.writerow(['page', 'row', 'epoch', 'writer', 'reference_index', 'target_index',
                      'reference', 'target', 'noise_seed'])
-    font = ImageFont.truetype(str(Path(__file__).parent / 'font/arial.ttf'), 16)
     page = []
     offset = 0
     try:
@@ -134,19 +163,7 @@ def save_best_comparisons(model, dataset, folder, epoch, rows):
                     offset += 1
                     if len(page) < rows and offset < len(pairs):
                         continue
-                    col = max(286, 24 + 2 * max(pic.width for _, pics in page for pic in pics))
-                    canvas = Image.new('RGB', (3*col, 40 + 100*len(page)), 'white')
-                    draw = ImageDraw.Draw(canvas)
-                    draw.rectangle((0, 0, canvas.width, 39), fill='#19354b')
-                    for j, title in enumerate(('Reference', 'Ground truth', f'Generated  |  Epoch {epoch}')):
-                        draw.text((j*col+12, 10), title, font=font, fill='white')
-                    for k, (caption, pics) in enumerate(page):
-                        top = 40 + k*100
-                        draw.rectangle((0, top, canvas.width, top+26), fill='#edf3f6')
-                        draw.text((12, top+3), caption, font=font, fill='#19354b')
-                        for j, pic in enumerate(pics):
-                            canvas.paste(pic.resize((2*pic.width, 2*pic.height), Image.Resampling.NEAREST),
-                                         (j*col+12, top+30))
+                    canvas = comparison_grid(page, ('Reference', 'Ground truth', f'Generated  |  Epoch {epoch}'))
                     buf = io.BytesIO()
                     canvas.save(buf, format='PNG', compress_level=2)
                     archive.writestr(name, buf.getvalue())

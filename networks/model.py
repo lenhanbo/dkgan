@@ -16,7 +16,7 @@ try:
 except ModuleNotFoundError:
     from tensorboardX import SummaryWriter
 
-from fid_kid.fid_kid_pad import calculate_kid_fid
+from fid_kid import calculate_kid_fid
 from networks.utils import _info, set_requires_grad, get_scheduler, idx_to_words, rand_clip
 from networks.BigGAN_networks import Generator, Discriminator
 from networks.module import Recognizer, WriterIdentifier, StyleEncoder
@@ -218,6 +218,9 @@ class AdversarialModel(BaseModel):
                                                     'kl_loss', 'gp_ctc', 'gp_info', 'gp_wid'])
         device = self.device
 
+        warmup = opt.training.get('ctc_warmup_epochs', 0)
+        if type(warmup) is not int or warmup < 0:
+            raise ValueError("training.ctc_warmup_epochs must be a non-negative integer")
         ctc_len_scale = 8
         history = []
         iter_count = 0
@@ -251,6 +254,9 @@ class AdversarialModel(BaseModel):
             del state
         first_iteration = iter_count
         for epoch in range(start, self.opt.training.epochs + 1):
+            use_fake_ctc = epoch > warmup
+            self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
+                       f"(starts at epoch {warmup + 1})")
             for i, (imgs, img_lens, lbs, lb_lens, wids) in enumerate(self.train_loader):
                 #############################
                 # Prepare inputs & Network Forward
@@ -328,7 +334,6 @@ class AdversarialModel(BaseModel):
 
                     ### Concatenating all generated images in a batch ###
                     cat_fake_imgs = torch.cat([fake_imgs, style_imgs], dim=0)
-                    cat_fake_lbs = fake_lbs.repeat(2, 1).detach()
                     cat_fake_lb_lens = fake_lb_lens.repeat(2,).detach()
                     cat_fake_img_lens = cat_fake_lb_lens * self.opt.char_width
 
@@ -339,12 +344,6 @@ class AdversarialModel(BaseModel):
                     ### Compute Adversarial loss ###
                     cat_fake_disc = self.models.D(cat_fake_imgs, cat_fake_img_lens, cat_fake_lb_lens)
                     adv_loss = -torch.mean(cat_fake_disc)
-
-                    ### CTC Auxiliary loss ###
-                    cat_fake_ctc = self.models.R(cat_fake_imgs)
-                    cat_fake_ctc_lens = cat_fake_img_lens // ctc_len_scale
-                    fake_ctc_loss = self.ctc_loss(cat_fake_ctc, cat_fake_lbs,
-                                                  cat_fake_ctc_lens, cat_fake_lb_lens)
 
                     ### Latent Style Reconstruction ###
                     styles = self.models.E(fake_imgs, fake_img_lens, self.models.W.cnn_backbone)
@@ -359,22 +358,31 @@ class AdversarialModel(BaseModel):
 
                     ### Gradient balance ###
                     grad_fake_adv = torch.autograd.grad(adv_loss, cat_fake_imgs, create_graph=True, retain_graph=True)[0]
-                    grad_fake_OCR = torch.autograd.grad(fake_ctc_loss, cat_fake_ctc, create_graph=True, retain_graph=True)[0]
                     grad_fake_info = torch.autograd.grad(info_loss, fake_imgs, create_graph=True, retain_graph=True)[0]
                     grad_fake_wid = torch.autograd.grad(fake_wid_loss, recn_wid_logits, create_graph=True, retain_graph=True)[0]
 
                     std_grad_adv = torch.std(grad_fake_adv)
-                    gp_ctc = torch.div(std_grad_adv, torch.std(grad_fake_OCR) + 1e-8).detach() + 1
-                    gp_ctc.clamp_max_(100)
+                    # Skip the entire fake OCR pass during warmup, including BN updates.
+                    weighted_ctc = adv_loss.new_zeros(())
+                    if use_fake_ctc:
+                        logits = self.models.R(cat_fake_imgs)
+                        fake_ctc_loss = self.ctc_loss(logits, fake_lbs.repeat(2, 1),
+                                                      cat_fake_img_lens // ctc_len_scale, cat_fake_lb_lens)
+                        grad_ocr = torch.autograd.grad(fake_ctc_loss, logits, retain_graph=True)[0]
+                        gp_ctc = (std_grad_adv / (grad_ocr.std() + 1e-8)).detach() + 1
+                        gp_ctc.clamp_max_(100)
+                        weighted_ctc = gp_ctc * fake_ctc_loss
+                        self.averager_meters.update('gp_ctc', gp_ctc.item())
+                        self.averager_meters.update('fake_ctc_loss', fake_ctc_loss.item())
+
                     gp_info = torch.div(std_grad_adv, torch.std(grad_fake_info) + 1e-8).detach() + 1
                     gp_wid = torch.div(std_grad_adv, torch.std(grad_fake_wid) + 1e-8).detach() + 1
                     gp_wid.clamp_max_(10)
-                    self.averager_meters.update('gp_ctc', gp_ctc.item())
                     self.averager_meters.update('gp_info', gp_info.item())
                     self.averager_meters.update('gp_wid', gp_wid.item())
 
                     g_loss = 2 * adv_loss + \
-                             gp_ctc * fake_ctc_loss + \
+                             weighted_ctc + \
                              gp_info * info_loss + \
                              gp_wid * fake_wid_loss + \
                              self.opt.training.lambda_kl * kl_loss
@@ -382,7 +390,6 @@ class AdversarialModel(BaseModel):
                         raise FloatingPointError(f"Non-finite generator loss at iteration {iter_count}")
                     g_loss.backward()
                     self.averager_meters.update('adv_loss', adv_loss.item())
-                    self.averager_meters.update('fake_ctc_loss', fake_ctc_loss.item())
                     self.averager_meters.update('info_loss', info_loss.item())
                     self.averager_meters.update('fake_wid_loss', fake_wid_loss.item())
                     self.averager_meters.update('kl_loss', kl_loss.item())
@@ -392,19 +399,22 @@ class AdversarialModel(BaseModel):
                     meter_vals = self.averager_meters.eval_all()
                     self.averager_meters.reset_all()
                     info = "[%3d|%3d]-[%4d|%4d] G:%.4f D-fake:%.4f D-real:%.4f " \
-                           "CTC-fake:%.4f CTC-real:%.4f Wid-fake:%.4f Wid-real:%.4f " \
+                           "CTC-fake:%s CTC-real:%.4f Wid-fake:%.4f Wid-real:%.4f " \
                            "Recn-z:%.4f Kl:%.4f" \
                            % (epoch, self.opt.training.epochs,
                               iter_count % len(self.train_loader), len(self.train_loader),
                               meter_vals['adv_loss'],
                               meter_vals['fake_disc_loss'], meter_vals['real_disc_loss'],
-                              meter_vals['fake_ctc_loss'], meter_vals['real_ctc_loss'],
+                              f"{meter_vals['fake_ctc_loss']:.4f}" if use_fake_ctc else "OFF",
+                              meter_vals['real_ctc_loss'],
                               meter_vals['fake_wid_loss'], meter_vals['real_wid_loss'],
                               meter_vals['info_loss'], meter_vals['kl_loss'])
                     self.print(info)
 
                     if self.writer:
                         for key, val in meter_vals.items():
+                            if not use_fake_ctc and key in ('gp_ctc', 'fake_ctc_loss'):
+                                continue
                             self.writer.add_scalar('loss/%s' % key, val, iter_count + 1)
 
                 iter_count += 1
@@ -502,7 +512,7 @@ class AdversarialModel(BaseModel):
     @torch.no_grad()
     def export_best_test(self, history):
         """Run only after last/resume have been saved. Leave best loaded for auto_eval."""
-        from evaluation import save_best_comparisons, save_test_archive
+        from evaluation import save_best_comparisons, save_test_archive, save_replication_preview, comparison_pairs
         count = history[-1]['samples']
         best_kid = self._best_full_kid(history, count)
         best = next(row for row in history if row['scope'] == 'full'
@@ -535,6 +545,9 @@ class AdversarialModel(BaseModel):
 
         rows = self.opt.valid.get('num_previews', 12)
         if rows > 0:
+            pairs = comparison_pairs(source, self.opt.seed)[:rows]
+            if pairs:
+                save_replication_preview(source, folder, best['epoch'], pairs)
             path = save_best_comparisons(self, source, folder, best['epoch'], rows)
             self.print(f"Reference / ground truth / generated: {path}")
 

@@ -11,6 +11,7 @@ from munch import unmunchify
 
 from lib.utils import yaml2config
 from networks import get_model
+from networks.local_style import configure_basis_checkpoint
 
 
 def main():
@@ -28,6 +29,8 @@ def main():
     parser.add_argument('--auto-eval', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     cfg = yaml2config(args.config)
+    if args.resume:
+        configure_basis_checkpoint(cfg, args.resume)
     if args.data_root:
         os.environ['SPISGAN_ROOT'] = str(Path(args.data_root).resolve())
     if args.device:

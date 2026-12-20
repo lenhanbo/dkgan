@@ -39,7 +39,7 @@ class Generator(nn.Module):
                  BN_eps=1e-5, SN_eps=1e-12, G_fp16=False,
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
                  one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
-                 local_routing='spatial', basis_count=0, basis_gain=False):
+                 local_routing='spatial', basis_count=0, basis_gain=False, basis_sizes=None):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -130,6 +130,8 @@ class Generator(nn.Module):
                      else self.which_embedding)
         if self.bn_linear=='SN':
             bn_linear = functools.partial(self.which_linear, bias=False)
+        if basis_sizes is not None and (not basis_count or len(basis_sizes) != basis_count):
+            raise ValueError("basis_sizes must match basis_count")
         if basis_gain and not basis_count:
             raise ValueError("basis_gain requires basis_count >= 2")
         if basis_count:
@@ -245,8 +247,8 @@ class Generator(nn.Module):
         if basis_count:
             for stage in self.blocks:
                 block = stage[0]
-                block.basis1 = StyleBasis(block.in_channels, self.z_chunk_size, basis_count)
-                block.basis2 = StyleBasis(block.out_channels, self.z_chunk_size, basis_count)
+                block.basis1 = StyleBasis(block.in_channels, self.z_chunk_size, basis_count, basis_sizes)
+                block.basis2 = StyleBasis(block.out_channels, self.z_chunk_size, basis_count, basis_sizes)
 
         if basis_gain:
             # Keep the same initial basis banks for same-seed ablations.

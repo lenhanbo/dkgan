@@ -1,6 +1,7 @@
 import argparse
 from lib.utils import yaml2config
 from networks import get_model
+from networks.local_style import configure_basis_checkpoint
 import random
 import ast
 
@@ -38,6 +39,7 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
     cfg = yaml2config(args.config)
+    configure_basis_checkpoint(cfg, args.ckpt)
     cfg.seed = random.randint(0, 10000)
     cfg.valid.dset_split = args.split
 

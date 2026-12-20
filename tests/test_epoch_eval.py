@@ -28,7 +28,13 @@ class EpochEvaluationTests(unittest.TestCase):
         BaseModel.__init__(self.model, cfg, temp.name)
         self.model.max_valid_image_width = 320
         self.model.image_generator = lambda loader, guided: iter(loader)
-        self.data = [(torch.zeros(1, 32, 17 + i), [1, 2], i) for i in range(11)]
+        class TestData(list):
+            wids = [i % 3 for i in range(11)]
+            lb_seek_idxs = list(range(11))
+            lb_lens = [1] * 11
+            lbs = list(map(ord, 'abcdefghijk'))
+        self.data = TestData((torch.zeros(1, 32, 17 + i), [1, 2], i) for i in range(11))
+        self.model.noise_dim = 32
         self.seen = []
 
     def score(self, cfg, real, generated, width, device):
@@ -55,7 +61,11 @@ class EpochEvaluationTests(unittest.TestCase):
                 self.model.evaluate_epoch(epoch, history)
                 self.assertFalse(list(self.root.rglob("*.png")))
                 if epoch == 3:
-                    self.model.export_best_test(history)
+                    def fake(model, batch, labels, lengths, noise, local):
+                        self.assertTrue(local)
+                        return torch.ones(len(labels), 1, 32, 16)
+                    with patch('evaluation.synthesize', fake):
+                        self.model.export_best_test(history)
                 with (self.model.log_root / 'eval_history.csv').open(newline='') as f:
                     rows = list(csv.DictReader(f))
                 self.assertEqual(len(rows), epoch)
@@ -67,7 +77,18 @@ class EpochEvaluationTests(unittest.TestCase):
         self.assertAlmostEqual(float(rows[-1]['KID_raw']), 1 / 11)
         from PIL import Image
         with Image.open(self.model.log_root / 'imgs/final_generated.png') as preview:
-            self.assertEqual(preview.height, 30 + 5 * 74)
+            self.assertEqual(preview.size, (3 * 286, 40 + 5 * 100))
+        with zipfile.ZipFile(self.model.log_root / 'imgs/best_comparisons.zip') as archive:
+            pairs = list(csv.DictReader(io.StringIO(archive.read('pairs.csv').decode())))
+            self.assertEqual(sorted(int(p['target_index']) for p in pairs), list(range(11)))
+            self.assertEqual(len({p['page'] for p in pairs}), 3)
+            for p in pairs:
+                self.assertEqual(p['epoch'], '3')
+                self.assertNotEqual(p['reference'], p['target'])
+                self.assertEqual(self.data.wids[int(p['reference_index'])],
+                                 self.data.wids[int(p['target_index'])])
+            self.assertEqual(archive.read('page_0001.png'),
+                             (self.model.log_root / 'imgs/final_generated.png').read_bytes())
         best = self.model.load(self.model.log_root / 'ckpts/best.pth')
         self.assertEqual(best['evaluation']['epoch'], 3)
         self.assertEqual(self.model._best_full_kid(

@@ -22,7 +22,7 @@ python train.py --data-root data/spisgan --output runs/dkgan
 python train.py --config configs/higan_spisgan.yml --data-root data/spisgan --output runs/higan
 ```
 
-Mỗi epoch tính FID/KID trên toàn bộ tập test. Sau khi lưu `last.pth` và `resume.pth` ở epoch cuối, chương trình nạp `best.pth` (KID thấp nhất) và xuất `imgs/best_test.zip`. ZIP chứa một PNG cho mỗi mẫu test trong `generated/`, bảng `manifest.csv` và điểm của epoch được chọn trong `metrics.json`. Ảnh dùng chính nội dung của reference. `valid.num_previews` chỉ giới hạn số cặp trong `imgs/final_generated.png`. Khi resume, giữ `best.pth` cùng thư mục với `resume.pth`. Chế độ `--max-steps` tắt đánh giá và xuất ảnh.
+Mỗi epoch tính FID/KID trên toàn bộ tập test. Sau khi lưu `last.pth` và `resume.pth` ở epoch cuối, chương trình nạp `best.pth` (KID thấp nhất) và xuất `imgs/best_test.zip`. ZIP chứa một PNG cho mỗi mẫu test trong `generated/`, bảng `manifest.csv` và điểm của epoch được chọn trong `metrics.json`. Ảnh trong ZIP này dùng chính nội dung của reference. Lượt inference riêng dùng hai từ khác nhau cùng writer, xuất ba cột Reference, Ground truth, Generated trong `imgs/best_comparisons.zip` kèm `pairs.csv`. Trang đầu được lưu ở `imgs/final_generated.png`. `valid.num_previews` đặt số hàng mỗi trang (0 tắt so sánh). Đặt `valid.full_comparisons: false` để chỉ tạo trang đầu. Khi resume, giữ `best.pth` cùng thư mục với `resume.pth`. Chế độ `--max-steps` tắt đánh giá và xuất ảnh.
 
 Sau mỗi lần đánh giá, `eval_history.csv` trong thư mục chạy lưu epoch, phạm vi (`full`), số ảnh, seed, FID, KID (×100) và KID_raw. `resume.pth` mang theo lịch sử này khi đổi phiên Kaggle. Checkpoint cũ chưa có lịch sử chỉ ghi từ epoch tiếp theo.
 

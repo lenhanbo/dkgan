@@ -81,7 +81,88 @@ def panel(image):
     return Image.fromarray(pixels.numpy()).convert('RGB')
 
 
-def save_test_archive(model, source, batches, folder, best, preview):
+def comparison_pairs(dataset, seed):
+    """Prefer readable style references and show different writers on the first page."""
+    rng = np.random.default_rng(seed)
+    groups = defaultdict(list)
+    texts = [transcript(dataset, i) for i in range(len(dataset))]
+    for i in rng.permutation(len(dataset)).tolist():
+        groups[int(dataset.wids[i])].append(i)
+    first, rest = [], []
+    for ids in groups.values():
+        ids.sort(key=lambda i: not (texts[i].isalpha() and 4 <= len(texts[i]) <= 9))
+        alt = next((j for j in ids if texts[j] != texts[ids[0]]), None)
+        if alt is None:
+            continue
+        for pos, target in enumerate(ids):
+            ref = ids[0] if texts[target] != texts[ids[0]] else alt
+            (first if pos == 0 else rest).append((ref, target))
+    return first + rest
+
+
+@torch.no_grad()
+def save_best_comparisons(model, dataset, folder, epoch, rows):
+    """Generate from a different word by the same writer, independently of FID/KID."""
+    seed = model.opt.seed
+    pairs = comparison_pairs(dataset, seed)
+    if not pairs:
+        raise ValueError("No writer with two different test transcripts")
+    full = model.opt.valid.get('full_comparisons', True)
+    if not full:
+        pairs = pairs[:rows]
+    path = folder / 'best_comparisons.zip'
+    tmp = path.with_suffix('.zip.tmp')
+    manifest = io.StringIO(newline='')
+    csvout = csv.writer(manifest)
+    csvout.writerow(['page', 'row', 'epoch', 'writer', 'reference_index', 'target_index',
+                     'reference', 'target', 'noise_seed'])
+    font = ImageFont.truetype(str(Path(__file__).parent / 'font/arial.ttf'), 16)
+    page = []
+    offset = 0
+    try:
+        with zipfile.ZipFile(tmp, 'w') as archive:
+            for images, widths in generate_batches(model, dataset, pairs, model.opt.valid.batch_size,
+                                                   seed, local=True):
+                for image, width in zip(images.cpu(), widths.tolist()):
+                    r, t = pairs[offset]
+                    writer = int(dataset.wids[t])
+                    src, dst = transcript(dataset, r), transcript(dataset, t)
+                    name = f'page_{offset // rows + 1:04d}.png'
+                    csvout.writerow([name, len(page)+1, epoch, writer, r, t, src, dst, seed+t])
+                    page.append((f'Writer {writer}     {src}  →  {dst}',
+                                 [panel(dataset[r][0]), panel(dataset[t][0]), panel(image[..., :width])]))
+                    offset += 1
+                    if len(page) < rows and offset < len(pairs):
+                        continue
+                    col = max(286, 24 + 2 * max(pic.width for _, pics in page for pic in pics))
+                    canvas = Image.new('RGB', (3*col, 40 + 100*len(page)), 'white')
+                    draw = ImageDraw.Draw(canvas)
+                    draw.rectangle((0, 0, canvas.width, 39), fill='#19354b')
+                    for j, title in enumerate(('Reference', 'Ground truth', f'Generated  |  Epoch {epoch}')):
+                        draw.text((j*col+12, 10), title, font=font, fill='white')
+                    for k, (caption, pics) in enumerate(page):
+                        top = 40 + k*100
+                        draw.rectangle((0, top, canvas.width, top+26), fill='#edf3f6')
+                        draw.text((12, top+3), caption, font=font, fill='#19354b')
+                        for j, pic in enumerate(pics):
+                            canvas.paste(pic.resize((2*pic.width, 2*pic.height), Image.Resampling.NEAREST),
+                                         (j*col+12, top+30))
+                    buf = io.BytesIO()
+                    canvas.save(buf, format='PNG', compress_level=2)
+                    archive.writestr(name, buf.getvalue())
+                    if offset == len(page):
+                        (folder / 'final_generated.png').write_bytes(buf.getvalue())
+                    page.clear()
+            if offset != len(pairs):
+                raise ValueError(f'Expected {len(pairs)} comparisons, got {offset}')
+            archive.writestr('pairs.csv', manifest.getvalue())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def save_test_archive(model, source, batches, folder, best):
     """Stream valid-width grayscale PNGs, indexed by the original test record."""
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / 'best_test.zip'
@@ -89,7 +170,6 @@ def save_test_archive(model, source, batches, folder, best, preview):
     manifest = io.StringIO(newline='')
     writer = csv.writer(manifest)
     writer.writerow(['filename', 'test_index', 'writer_id', 'text', 'width'])
-    limit = model.opt.valid.get('num_previews', 12)
     count = 0
     try:
         with zipfile.ZipFile(tmp, 'w') as archive:
@@ -108,8 +188,6 @@ def save_test_archive(model, source, batches, folder, best, preview):
                     text = model.label_converter.decode(label[:length], raw=True)
                     writer_id = int(source.wids[i]) if hasattr(source, 'wids') else wid
                     writer.writerow([filename, i, writer_id, text, width])
-                    if len(preview) < limit:
-                        preview.append((source[i][0], img.clone()))
                     count += 1
             if count != len(source):
                 raise ValueError(f'Expected {len(source)} test images, generated {count}')

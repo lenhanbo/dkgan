@@ -502,7 +502,7 @@ class AdversarialModel(BaseModel):
     @torch.no_grad()
     def export_best_test(self, history):
         """Run only after last/resume have been saved. Leave best loaded for auto_eval."""
-        from evaluation import save_test_archive
+        from evaluation import save_best_comparisons, save_test_archive
         count = history[-1]['samples']
         best_kid = self._best_full_kid(history, count)
         best = next(row for row in history if row['scope'] == 'full'
@@ -523,7 +523,6 @@ class AdversarialModel(BaseModel):
             raise ValueError('Best evaluation must cover the full test split')
         loader = self._source_loader(source)
         folder = Path(self.log_root) / self.opt.training.sample_dir
-        preview = []
         with torch.random.fork_rng():
             if rng:
                 torch.set_rng_state(rng['cpu'])
@@ -531,27 +530,13 @@ class AdversarialModel(BaseModel):
                 self.print("Legacy best checkpoint: regenerating with the configured seed")
                 torch.manual_seed(self.opt.seed)
             archive = save_test_archive(self, source, self.image_generator(loader, True),
-                                        folder, best, preview)
+                                        folder, best)
         self.print(f"Best epoch {best['epoch']} | {count} test images: {archive}")
 
-        if preview:
-            from PIL import Image, ImageDraw
-            from evaluation import panel
-            width = max(img.size(-1) for pair in preview for img in pair) * 2 + 20
-            height = preview[0][0].size(-2) * 2 + 10
-            grid = Image.new('RGB', (2 * width, 30 + len(preview) * height), 'white')
-            draw = ImageDraw.Draw(grid)
-            for col, title in enumerate(('Reference / real', 'Generated')):
-                draw.text((col * width + 10, 8), title, fill='black')
-            for row, pair in enumerate(preview):
-                for col, img in enumerate(pair):
-                    pic = panel(img)
-                    grid.paste(pic.resize((2 * pic.width, 2 * pic.height)),
-                               (col * width + 10, 30 + row * height))
-            path = Path(self.log_root) / self.opt.training.sample_dir / 'final_generated.png'
-            path.parent.mkdir(parents=True, exist_ok=True)
-            grid.save(path)
-            self.print(f"Final preview: {path}")
+        rows = self.opt.valid.get('num_previews', 12)
+        if rows > 0:
+            path = save_best_comparisons(self, source, folder, best['epoch'], rows)
+            self.print(f"Reference / ground truth / generated: {path}")
 
     def validate(self, guided=True):
         scores, _ = self._validation_scores(guided)

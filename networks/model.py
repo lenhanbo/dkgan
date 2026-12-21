@@ -376,6 +376,7 @@ class AdversarialModel(BaseModel):
                         self.averager_meters.update('fake_ctc_loss', fake_ctc_loss.item())
 
                     gp_info = torch.div(std_grad_adv, torch.std(grad_fake_info) + 1e-8).detach() + 1
+                    gp_info.clamp_max_(50)
                     gp_wid = torch.div(std_grad_adv, torch.std(grad_fake_wid) + 1e-8).detach() + 1
                     gp_wid.clamp_max_(10)
                     self.averager_meters.update('gp_info', gp_info.item())

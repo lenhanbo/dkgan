@@ -38,8 +38,8 @@ class PaddingTests(unittest.TestCase):
         torch.testing.assert_close(layer.stored_mean, ref.stored_mean)
         torch.testing.assert_close(layer.stored_var, ref.stored_var)
 
-    def _run_case(self, local, basis_count=0, basis_gain=False, basis_sizes=None):
-        g = generator(local, basis_count, basis_gain, basis_sizes)
+    def _run_case(self, local, basis_count=0, basis_gain=False, basis_sizes=None, model=None):
+        g = model if model is not None else generator(local, basis_count, basis_gain, basis_sizes)
         z = torch.randn(3, 128)
         y = torch.randint(1, 79, (3, 10))
         lengths = torch.tensor([6, 1, 10])
@@ -86,6 +86,32 @@ class PaddingTests(unittest.TestCase):
         cfg = yaml2config('configs/higan_basis.yml').GenModel
         self.assertEqual(cfg.basis_sizes, [[3, 3]] * 3 + [[5, 5], [7, 7], [3, 7], [7, 3]])
         self._run_case(False, cfg.basis_count, cfg.basis_gain, cfg.basis_sizes)
+
+    def test_channel_spatial_gate(self):
+        from lib.utils import yaml2config
+        cfg = yaml2config('configs/higan_basis.yml').GenModel
+        self.assertIs(cfg.basis_spatial, True)
+        g = Generator(**cfg)
+        gates = [m for name, m in g.named_modules() if name.endswith('.spatial_gate')]
+        self.assertEqual([m.in_channels for m in gates], [128, 64, 64, 64])
+        self.assertTrue(all(m.groups == 1 and m.kernel_size == (3, 3) for m in gates))
+        self.assertEqual(sum(p.numel() for m in gates for p in m.parameters()), 258368)
+        layer = g.blocks[1][0].basis1
+        x, s = torch.randn(2, 128, 8, 16), torch.randn(2, 32)
+        with torch.no_grad():
+            baseline = copy.deepcopy(layer)
+            baseline.spatial_gate = None
+            delta = baseline(x, s, None) - x
+            original = layer(x, s, None)
+            torch.testing.assert_close(original, x + 0.5 * delta)
+            # Input channel 1 controls output channel 0.
+            layer.spatial_gate.weight[0, 1, 1, 1] = 1
+            changed = layer(x, s, None)
+            torch.testing.assert_close(changed[:, 1:], original[:, 1:])
+            torch.testing.assert_close(changed[:, 0], x[:, 0] + delta[:, 0] * x[:, 1].sigmoid())
+            for gate in gates:
+                gate.weight.normal_(0, 0.02)
+        self._run_case(False, basis_count=7, model=g)
 
     def test_mixed_basis_matches_seven_independent_convolutions(self):
         from networks.local_style import StyleBasis

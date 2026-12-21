@@ -101,6 +101,10 @@ def configure_basis_checkpoint(cfg, checkpoint):
     elif not cfg.GenModel.get('basis_sizes'):
         raise ValueError("Mixed basis checkpoint requires its training config with basis_sizes")
     cfg.GenModel.basis_gain = prefix + 'gain.weight' in weights
+    spatial = weights.get('blocks.1.0.basis1.spatial_gate.weight')
+    cfg.GenModel.basis_spatial = spatial is not None
+    if spatial is not None and spatial.shape[1:] == (1, 7, 7):
+        cfg.GenModel.basis_spatial = 'dw7'
 
 
 class StyleBasis(nn.Module):
@@ -113,6 +117,7 @@ class StyleBasis(nn.Module):
         super().__init__()
         self.router = nn.Linear(style_dim, channels * count)
         self.gain = None
+        self.spatial_gate = None
         self.sizes = None
         if sizes is None:
             # Preserve the original uniform 3x3 checkpoint layout.
@@ -148,6 +153,19 @@ class StyleBasis(nn.Module):
         nn.init.zeros_(self.gain.weight)
         nn.init.zeros_(self.gain.bias)
 
+    def enable_spatial(self, mode=True):
+        # Parallel gate as in gated convolution (Yu et al., ICCV 2019).
+        c = self.basis.size(0)
+        if mode is True:
+            self.spatial_gate = nn.Conv2d(c, c, 3, padding=1)
+        elif mode == 'dw7':
+            self.spatial_gate = nn.Conv2d(c, c, 7, padding=3, groups=c)
+        else:
+            raise ValueError(f"Unknown basis_spatial mode: {mode}")
+        self.legacy_dw7 = mode == 'dw7'
+        nn.init.zeros_(self.spatial_gate.weight)
+        nn.init.zeros_(self.spatial_gate.bias)
+
     def forward(self, x, style, valid):
         b, c = x.shape[:2]
         alpha = self.router(style).reshape(b, c, -1).softmax(-1)
@@ -158,6 +176,11 @@ class StyleBasis(nn.Module):
         if valid is not None:
             x = x * valid
         delta = depthwise_bank(x, kernel.unsqueeze(1)).squeeze(1)
+        if self.spatial_gate is not None:
+            gate = torch.sigmoid(self.spatial_gate(x))
+            if self.legacy_dw7:
+                gate = 2 * gate
+            delta = delta * gate
         out = x + delta
         return out if valid is None else out * valid
 

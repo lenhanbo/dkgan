@@ -60,6 +60,7 @@ test:
 # network configuration
 
 GenModel:
+  basis_spatial: true  # Full 3x3 convolution + sigmoid in GBlocks 2 and 3
   basis_gain: true  # Set false for the original basis-only checkpoint
   basis_count: 7
   basis_sizes: [[3, 3], [3, 3], [3, 3], [5, 5], [7, 7], [3, 7], [7, 3]]  # height, width

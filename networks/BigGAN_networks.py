@@ -39,7 +39,8 @@ class Generator(nn.Module):
                  BN_eps=1e-5, SN_eps=1e-12, G_fp16=False,
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
                  one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
-                 local_routing='spatial', basis_count=0, basis_gain=False, basis_sizes=None):
+                 local_routing='spatial', basis_count=0, basis_gain=False, basis_sizes=None,
+                 basis_spatial=False):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -132,6 +133,8 @@ class Generator(nn.Module):
             bn_linear = functools.partial(self.which_linear, bias=False)
         if basis_sizes is not None and (not basis_count or len(basis_sizes) != basis_count):
             raise ValueError("basis_sizes must match basis_count")
+        if basis_spatial and not basis_count:
+            raise ValueError("basis_spatial requires basis_count >= 2")
         if basis_gain and not basis_count:
             raise ValueError("basis_gain requires basis_count >= 2")
         if basis_count:
@@ -255,6 +258,11 @@ class Generator(nn.Module):
             for stage in self.blocks:
                 stage[0].basis1.enable_gain()
                 stage[0].basis2.enable_gain()
+
+        if basis_spatial:
+            for stage in self.blocks[1:]:
+                stage[0].basis1.enable_spatial(basis_spatial)
+                stage[0].basis2.enable_spatial(basis_spatial)
 
         self.local_style = local_style
         if local_style:

@@ -44,6 +44,19 @@ class EpochEvaluationTests(unittest.TestCase):
         kid = (4 - len(self.seen)) / len(ids)
         return dict(FID=2.5, KID=kid * 100, KID_raw=kid)
 
+    def test_five_epoch_snapshots(self):
+        folder = self.root / 'ckpts'
+        for epoch in range(1, 12):
+            self.model.save('last', epoch, evaluation={'epoch': epoch})
+            self.model.save('resume', epoch, iteration=epoch * 20)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         ['epoch_005.pth', 'epoch_010.pth', 'last.pth', 'resume.pth'])
+        for epoch in (5, 10):
+            state = torch.load(folder / f'epoch_{epoch:03d}.pth', weights_only=True)
+            self.assertEqual(state['Epoch'], epoch)
+            self.assertEqual(state['evaluation'], {'epoch': epoch})
+        self.assertEqual(torch.load(folder / 'last.pth', weights_only=True)['Epoch'], 11)
+
     def test_full_resume_and_final_preview(self):
         history = []
         rng = torch.get_rng_state()

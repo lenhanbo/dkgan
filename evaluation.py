@@ -233,7 +233,7 @@ def save_preview(model, dataset, path, count=8, seed=123456, baseline=None,
     titles = ['Reference', 'Ground truth']
     if baseline is not None:
         titles.append('HiGAN')
-    titles += ['Local OFF', 'Local ON'] if has_local else ['HiGAN']
+    titles += ['Local OFF', 'Local ON'] if has_local else ['Generated']
     rows = []
     for row, (r, i) in enumerate(pairs[:count]):
         ref, target = dataset[r], dataset[i]

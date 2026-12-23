@@ -23,6 +23,7 @@ from networks.module import Recognizer, WriterIdentifier, StyleEncoder
 from lib.datasets import get_dataset, get_collect_fn, Hdf5Dataset
 from lib.alphabet import strLabelConverter, get_lexicon, get_true_alphabet, Alphabets
 from lib.utils import get_logger, AverageMeterManager, option_to_string
+from networks.wst_loss import ScatteringL1
 from networks.rand_dist import prepare_z_dist, prepare_y_dist
 
 
@@ -83,10 +84,16 @@ class BaseModel(object):
             ckpt[key] = val
 
         ckpt['Epoch'] = epoch_done
-        ckpt_save_path = os.path.join(self.log_root, self.opt.training.ckpt_dir, tag + '.pth')
-        os.makedirs(os.path.dirname(ckpt_save_path), exist_ok=True)
-        torch.save(ckpt, ckpt_save_path + '.tmp')
-        os.replace(ckpt_save_path + '.tmp', ckpt_save_path)
+        folder = Path(self.log_root) / self.opt.training.ckpt_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        tags = [tag]
+        if tag == 'last' and epoch_done > 0 and epoch_done % 5 == 0:
+            tags.append(f'epoch_{epoch_done:03d}')
+        for name in tags:
+            path = folder / f'{name}.pth'
+            tmp = path.with_suffix('.pth.tmp')
+            torch.save(ckpt, tmp)
+            os.replace(tmp, path)
 
     def load(self, ckpt, map_location=None, modules=None):
         if modules is None:
@@ -157,14 +164,18 @@ class AdversarialModel(BaseModel):
         return self.models.E(images, widths, self.models.W.cnn_backbone,
                              vae_mode=training, return_local=True, trace=trace)
 
-    def generate_training_pair(self, images, widths, labels, lengths):
+    def generate_training_pair(self, images, widths, labels, lengths, reconstruct=None):
         # Only reference generation uses local conditioning. E(fake) for
         # latent reconstruction still returns the original global mean.
         z = self.z.sample_()
         random_images = self.models.G(z, labels, lengths)
         (style, mu, logvar), local = self.encode_reference(images, widths, training=True)
         noise = torch.randn(images.size(0), self.noise_dim, device=images.device)
-        conditioned = self.models.G(torch.cat((noise, style), -1), labels, lengths, local)
+        latent = torch.cat((noise, style), -1)
+        conditioned = self.models.G(latent, labels, lengths, local)
+        if reconstruct is not None:
+            rec = self.models.G(latent, *reconstruct, local)
+            return random_images, conditioned, mu, logvar, z, rec
         return random_images, conditioned, mu, logvar, z
 
     def train(self, resume=None, max_steps=None):
@@ -211,11 +222,16 @@ class AdversarialModel(BaseModel):
             D=get_scheduler(self.optimizers.D, opt.training)
         )
 
+        wst_weight = float(opt.training.get('lambda_wst', 0))
+        if not np.isfinite(wst_weight) or wst_weight < 0:
+            raise ValueError("lambda_wst must be finite and non-negative")
+        wst = ScatteringL1(opt.training.get('wst_j', 2), opt.training.get('wst_l', 8)) if wst_weight else None
+        wst_metrics = ['wst_s1', 'wst_s2', 'wst_total'] if wst is not None else []
         self.averager_meters = AverageMeterManager(['adv_loss', 'fake_disc_loss',
                                                     'real_disc_loss', 'info_loss',
                                                     'fake_ctc_loss', 'real_ctc_loss',
                                                     'fake_wid_loss', 'real_wid_loss',
-                                                    'kl_loss', 'gp_ctc', 'gp_info', 'gp_wid'])
+                                                    'kl_loss', 'gp_ctc', 'gp_info', 'gp_wid'] + wst_metrics)
         device = self.device
 
         warmup = opt.training.get('ctc_warmup_epochs', 0)
@@ -328,8 +344,9 @@ class AdversarialModel(BaseModel):
                     fake_lbs, fake_lb_lens = fake_lbs.to(device).detach(), fake_lb_lens.to(device).detach()
                     fake_img_lens = fake_lb_lens * self.opt.char_width
 
-                    fake_imgs, style_imgs, enc_mu, enc_logvar, z = self.generate_training_pair(
-                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens)
+                    reconstruction = (real_lbs.long(), real_lb_lens) if wst is not None else None
+                    fake_imgs, style_imgs, enc_mu, enc_logvar, z, *rec = self.generate_training_pair(
+                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens, reconstruction)
                     style_img_lens = fake_lb_lens * self.opt.char_width
 
                     ### Concatenating all generated images in a batch ###
@@ -387,6 +404,14 @@ class AdversarialModel(BaseModel):
                              gp_info * info_loss + \
                              gp_wid * fake_wid_loss + \
                              self.opt.training.lambda_kl * kl_loss
+                    if wst is not None:
+                        if not torch.equal(real_img_lens, real_lb_lens * opt.char_width):
+                            raise ValueError("WST requires aligned reference and reconstructed word widths")
+                        s1, s2 = wst(real_imgs, rec[0], real_img_lens)
+                        wst_total = s1 + s2
+                        g_loss = g_loss + wst_weight * wst_total
+                        for key, value in zip(wst_metrics, (s1, s2, wst_total)):
+                            self.averager_meters.update(key, value.item())
                     if not torch.isfinite(g_loss):
                         raise FloatingPointError(f"Non-finite generator loss at iteration {iter_count}")
                     g_loss.backward()
@@ -410,6 +435,9 @@ class AdversarialModel(BaseModel):
                               meter_vals['real_ctc_loss'],
                               meter_vals['fake_wid_loss'], meter_vals['real_wid_loss'],
                               meter_vals['info_loss'], meter_vals['kl_loss'])
+                    if wst is not None:
+                        info += (f" WST-S1:{meter_vals['wst_s1']:.6f} WST-S2:{meter_vals['wst_s2']:.6f}"
+                                 f" WST:{meter_vals['wst_total']:.6f}")
                     self.print(info)
 
                     if self.writer:

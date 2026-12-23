@@ -48,15 +48,15 @@ def ctc_weights(logits, labels):
     return (scores - scores.logsumexp(-1, keepdim=True)).exp()
 
 
-def character_nce(pred, target, chars, temperature):
-    """One paired real key per query. Exclude all other copies of the same letter."""
+def writer_nce(pred, target, writer_ids, temperature):
+    """One paired real key per query. Exclude all other words by the same writer."""
     if temperature <= 0:
         raise ValueError("Temperature must be positive")
     similarities = F.normalize(pred, dim=-1) @ F.normalize(target.detach(), dim=-1).T
-    exclude = chars[:, None].eq(chars[None, :])
+    exclude = writer_ids[:, None].eq(writer_ids[None, :])
     exclude.fill_diagonal_(False)
     logits = (similarities / temperature).masked_fill(exclude, float('-inf'))
-    return F.cross_entropy(logits, torch.arange(chars.numel(), device=chars.device))
+    return F.cross_entropy(logits, torch.arange(writer_ids.numel(), device=writer_ids.device))
 
 
 @contextmanager
@@ -73,13 +73,15 @@ def frozen_eval(*models):
 
 
 def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
-                          recognizer=None, writer=None, temperature=0.1):
+                          recognizer=None, writer=None, writer_ids=None, temperature=0.1):
+    if writer is not None and (writer_ids is None or writer_ids.shape != widths.shape):
+        raise ValueError("Writer InfoNCE requires one writer ID per word")
     if real.shape != recon.shape or not torch.equal(widths, lengths * char_width):
         raise ValueError("Expected aligned IAM word widths for reconstruction")
     groups = {}
     for i, length in enumerate(lengths.tolist()):
         groups.setdefault(length, []).append(i)
-    targets, predictions, characters, distances = [], [], [], []
+    targets, predictions, grouped_ids, distances = [], [], [], []
     # Crop before either CNN so even boundary features ignore batch padding.
     with frozen_eval(recognizer, writer):
         for n, indices in groups.items():
@@ -90,7 +92,10 @@ def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
             if writer is not None:
                 features = writer.writer_features(pair, widths.index_select(0, idx).repeat(2))
                 ref, pred = features.chunk(2)
-                distances.append(1 - F.cosine_similarity(pred, ref.detach(), dim=1))
+                # Keep the same width-group order for keys, queries and IDs.
+                targets.append(ref.detach())
+                predictions.append(pred)
+                grouped_ids.append(writer_ids.index_select(0, idx))
             if recognizer is not None:
                 text = labels.index_select(0, idx)[:, :n]
                 logits, features = recognizer(pair, return_features=True)
@@ -98,13 +103,11 @@ def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
                 weights = ctc_weights(logits[:, :frames], text.repeat(2, 1))
                 pooled = weights.bmm(features[:, :frames].float())
                 ref, pred = pooled.chunk(2)
-                targets.append(ref.detach().flatten(0, 1))
-                predictions.append(pred.flatten(0, 1))
-                characters.append(text.flatten())
+                distances.append(1 - F.cosine_similarity(pred, ref.detach(), dim=-1).flatten())
     losses = {}
     if distances:
-        losses['siamese'] = torch.cat(distances).mean()
+        losses['ctc_fm'] = torch.cat(distances).mean()
     if targets:
-        losses['ctc_contrast'] = character_nce(torch.cat(predictions), torch.cat(targets),
-                                               torch.cat(characters), temperature)
+        losses['writer_nce'] = writer_nce(torch.cat(predictions), torch.cat(targets),
+                                          torch.cat(grouped_ids), temperature)
     return losses

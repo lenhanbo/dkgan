@@ -23,6 +23,7 @@ from networks.module import Recognizer, WriterIdentifier, StyleEncoder
 from lib.datasets import get_dataset, get_collect_fn, Hdf5Dataset
 from lib.alphabet import strLabelConverter, get_lexicon, get_true_alphabet, Alphabets
 from lib.utils import get_logger, AverageMeterManager, option_to_string
+from networks.reconstruction import reconstruction_losses
 from networks.wst_loss import ScatteringL1
 from networks.rand_dist import prepare_z_dist, prepare_y_dist
 
@@ -226,12 +227,20 @@ class AdversarialModel(BaseModel):
         if not np.isfinite(wst_weight) or wst_weight < 0:
             raise ValueError("lambda_wst must be finite and non-negative")
         wst = ScatteringL1(opt.training.get('wst_j', 2), opt.training.get('wst_l', 8)) if wst_weight else None
+        rec_weights = {k: float(opt.training.get('lambda_' + k, 0))
+                       for k in ('siamese', 'ctc_contrast')}
+        temperature = float(opt.training.get('contrast_temperature', 0.1))
+        if any(v < 0 or not np.isfinite(v) for v in rec_weights.values()):
+            raise ValueError("Reconstruction weights must be finite and non-negative")
+        if not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError("contrast_temperature must be finite and positive")
+        rec_metrics = [k for k, v in rec_weights.items() if v]
         wst_metrics = ['wst_s1', 'wst_s2', 'wst_total'] if wst is not None else []
         self.averager_meters = AverageMeterManager(['adv_loss', 'fake_disc_loss',
                                                     'real_disc_loss', 'info_loss',
                                                     'fake_ctc_loss', 'real_ctc_loss',
                                                     'fake_wid_loss', 'real_wid_loss',
-                                                    'kl_loss', 'gp_ctc', 'gp_info', 'gp_wid'] + wst_metrics)
+                                                    'kl_loss', 'gp_ctc', 'gp_info', 'gp_wid'] + wst_metrics + rec_metrics)
         device = self.device
 
         warmup = opt.training.get('ctc_warmup_epochs', 0)
@@ -271,6 +280,9 @@ class AdversarialModel(BaseModel):
         first_iteration = iter_count
         for epoch in range(start, self.opt.training.epochs + 1):
             use_fake_ctc = epoch > warmup
+            use_contrast = use_fake_ctc and rec_weights['ctc_contrast'] > 0
+            use_siamese = rec_weights['siamese'] > 0
+            need_rec = use_contrast or use_siamese or wst is not None
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
             for i, (imgs, img_lens, lbs, lb_lens, wids) in enumerate(self.train_loader):
@@ -344,7 +356,7 @@ class AdversarialModel(BaseModel):
                     fake_lbs, fake_lb_lens = fake_lbs.to(device).detach(), fake_lb_lens.to(device).detach()
                     fake_img_lens = fake_lb_lens * self.opt.char_width
 
-                    reconstruction = (real_lbs.long(), real_lb_lens) if wst is not None else None
+                    reconstruction = (real_lbs.long(), real_lb_lens) if need_rec else None
                     fake_imgs, style_imgs, enc_mu, enc_logvar, z, *rec = self.generate_training_pair(
                         real_imgs, real_img_lens, fake_lbs, fake_lb_lens, reconstruction)
                     style_img_lens = fake_lb_lens * self.opt.char_width
@@ -412,6 +424,14 @@ class AdversarialModel(BaseModel):
                         g_loss = g_loss + wst_weight * wst_total
                         for key, value in zip(wst_metrics, (s1, s2, wst_total)):
                             self.averager_meters.update(key, value.item())
+                    if use_contrast or use_siamese:
+                        losses = reconstruction_losses(
+                            real_imgs, rec[0], real_img_lens, real_lbs, real_lb_lens, opt.char_width,
+                            recognizer=self.models.R if use_contrast else None,
+                            writer=self.models.W if use_siamese else None, temperature=temperature)
+                        for name, value in losses.items():
+                            g_loss = g_loss + rec_weights[name] * value
+                            self.averager_meters.update(name, value.item())
                     if not torch.isfinite(g_loss):
                         raise FloatingPointError(f"Non-finite generator loss at iteration {iter_count}")
                     g_loss.backward()
@@ -438,11 +458,17 @@ class AdversarialModel(BaseModel):
                     if wst is not None:
                         info += (f" WST-S1:{meter_vals['wst_s1']:.6f} WST-S2:{meter_vals['wst_s2']:.6f}"
                                  f" WST:{meter_vals['wst_total']:.6f}")
+                    if use_siamese:
+                        info += f" Siamese:{meter_vals['siamese']:.5f}"
+                    if use_contrast:
+                        info += f" CTC-NCE:{meter_vals['ctc_contrast']:.5f}"
+                    elif rec_weights['ctc_contrast']:
+                        info += " CTC-NCE:OFF"
                     self.print(info)
 
                     if self.writer:
                         for key, val in meter_vals.items():
-                            if not use_fake_ctc and key in ('gp_ctc', 'fake_ctc_loss'):
+                            if not use_fake_ctc and key in ('gp_ctc', 'fake_ctc_loss', 'ctc_contrast'):
                                 continue
                             self.writer.add_scalar('loss/%s' % key, val, iter_count + 1)
 

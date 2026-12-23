@@ -199,14 +199,16 @@ class WriterIdentifier(nn.Module):
         if init != 'none':
             init_weights(self, init)
 
-    def forward(self, img, img_len):
+    def writer_features(self, img, img_len):
         feat = self.cnn_backbone(img)
         img_len = img_len // self.reduce_len_scale
         out_w = self.cnn_wid(feat).squeeze(-2)
         img_len_mask = _len2mask(img_len, out_w.size(-1)).unsqueeze(1).float().detach()
         wid_feat = (out_w * img_len_mask).sum(dim=-1) / (img_len.unsqueeze(1).float() + 1e-8)
-        wid_logits = self.linear_wid(wid_feat)
-        return wid_logits
+        return wid_feat
+
+    def forward(self, img, img_len):
+        return self.linear_wid(self.writer_features(img, img_len))
 
 
 
@@ -267,7 +269,7 @@ class Recognizer(nn.Module):
         if init != 'none':
             init_weights(self, init)
 
-    def forward(self, x, x_len=None):
+    def forward(self, x, x_len=None, return_features=False):
         cnn_feat = self.cnn_backbone(x)
         cnn_feat2 = self.cnn_ctc(cnn_feat)
         ctc_feat = cnn_feat2.squeeze(-2).transpose(1, 2)
@@ -278,6 +280,8 @@ class Recognizer(nn.Module):
                 ctc_len = None
             ctc_feat = self.rnn_ctc(ctc_feat, ctc_len)
         logits = self.ctc_cls(ctc_feat)
+        if return_features:
+            return logits, ctc_feat
         if self.training:
             logits = logits.transpose(0, 1).log_softmax(2)
             logits.requires_grad_(True)

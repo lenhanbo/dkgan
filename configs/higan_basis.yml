@@ -25,7 +25,10 @@ training:
   adam_b1: 0.5
   adam_b2: 0.999
   lambda_kl: 0.0001
-  lambda_wst: 1.0  # 0 skips reconstruction entirely
+  lambda_wst: 0.0
+  lambda_ctc_contrast: 1.0  # starts after ctc_warmup_epochs
+  contrast_temperature: 0.1
+  lambda_siamese: 1.0
   wst_j: 2
   wst_l: 8
   # sampling and saving

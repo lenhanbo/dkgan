@@ -26,7 +26,7 @@ training:
   adam_b2: 0.999
   lambda_kl: 0.0001
   lambda_wst: 0.0
-  lambda_ctc_fm: 1.0  # starts after ctc_warmup_epochs
+  lambda_ctc_fm: 0.0  # off for now; when > 0, starts after ctc_warmup_epochs
   writer_nce_temperature: 0.1
   lambda_writer_nce: 1.0
   wst_j: 2
@@ -41,7 +41,7 @@ training:
   n_class: 81
   capitalize_ratio: 0.5
   sort_input: false
-  num_critic_train: 2
+  num_critic_train: 4
 
 
 valid:

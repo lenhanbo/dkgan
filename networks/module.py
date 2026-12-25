@@ -199,13 +199,13 @@ class WriterIdentifier(nn.Module):
         if init != 'none':
             init_weights(self, init)
 
-    def writer_features(self, img, img_len):
+    def writer_features(self, img, img_len, return_map=False):
         feat = self.cnn_backbone(img)
         img_len = img_len // self.reduce_len_scale
         out_w = self.cnn_wid(feat).squeeze(-2)
         img_len_mask = _len2mask(img_len, out_w.size(-1)).unsqueeze(1).float().detach()
         wid_feat = (out_w * img_len_mask).sum(dim=-1) / (img_len.unsqueeze(1).float() + 1e-8)
-        return wid_feat
+        return (wid_feat, feat) if return_map else wid_feat
 
     def forward(self, img, img_len):
         return self.linear_wid(self.writer_features(img, img_len))

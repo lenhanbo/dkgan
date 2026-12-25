@@ -3,7 +3,7 @@ import unittest
 
 import torch
 from networks.module import Recognizer, WriterIdentifier
-from networks.reconstruction import ctc_weights, writer_nce, reconstruction_losses
+from networks.reconstruction import ctc_weights, letter_cells, letter_style, writer_nce, reconstruction_losses
 
 
 class ReconstructionTests(unittest.TestCase):
@@ -96,3 +96,68 @@ class ReconstructionTests(unittest.TestCase):
         self.assertTrue(w.training and r.training)
         for before, after in zip(stats, (v for m in (r, w) for v in m.buffers())):
             torch.testing.assert_close(before, after)
+
+    def test_letter_cells_keep_order_and_repeats(self):
+        columns = torch.arange(10.).view(1, 1, 1, 10).expand(2, 3, 2, 10)
+        cells = letter_cells(columns, 5)  # h e l l o: two columns each
+        self.assertEqual(cells.shape, (2, 5, 6))
+        torch.testing.assert_close(cells[0, :, 0], torch.tensor([.5, 2.5, 4.5, 6.5, 8.5]))
+        with self.assertRaises(ValueError):
+            letter_cells(columns, 4)
+
+    def test_letter_push_only_when_another_writer_is_closer(self):
+        def unit(degrees):
+            angle = torch.deg2rad(torch.tensor(degrees, dtype=torch.float))
+            return torch.stack((angle.cos(), angle.sin()), -1)
+        real = unit([0, 30]).requires_grad_()
+        same, writers = torch.tensor([5, 5]), torch.tensor([1, 2])
+        # A similar writer (30 degrees away) costs nothing while each letter is nearer its own.
+        pull, push = letter_style(unit([10, 30]), real, same, writers)
+        self.assertEqual(push.item(), 0)
+        self.assertAlmostEqual(pull.item(), (1 - unit(10)[0].item()) / 2, places=5)
+        # Now letter 0 is nearer the other writer: cos(10) - cos(20), averaged over two letters.
+        generated = unit([20, 30]).requires_grad_()
+        pull, push = letter_style(generated, real, same, writers)
+        self.assertAlmostEqual(push.item(), (unit(10)[0] - unit(20)[0]).item() / 2, places=5)
+        push.backward()
+        self.assertGreater(generated.grad[0].abs().sum().item(), 0)
+        self.assertEqual(generated.grad[1].abs().sum().item(), 0)
+        self.assertIsNone(real.grad)
+        # Another letter, or another word by the same writer, is never a reason to push.
+        for labels, ids in ((torch.tensor([5, 6]), writers), (same, torch.tensor([1, 1]))):
+            self.assertEqual(letter_style(unit([20, 30]), real, labels, ids)[1].item(), 0)
+
+    def test_letter_losses_in_words(self):
+        w = WriterIdentifier(norm='bn').requires_grad_(False)
+        stats = [v.clone() for v in w.buffers()]
+        real = torch.randn(3, 1, 32, 48)
+        rec = torch.randn_like(real, requires_grad=True)
+        labels = torch.tensor([[2, 0, 0], [2, 2, 3], [4, 0, 0]])
+        args = (torch.tensor([16, 48, 16]), labels, torch.tensor([1, 3, 1]), 16)
+        options = dict(writer=w, writer_ids=torch.tensor([1, 2, 3]))
+        plain = reconstruction_losses(real, rec, *args, **options)
+        self.assertEqual(list(plain), ['writer_nce'])
+        both = reconstruction_losses(real, rec, *args, letters=True, **options)
+        torch.testing.assert_close(both['writer_nce'], plain['writer_nce'])
+        only = reconstruction_losses(real, rec, *args, letters=True, word_style=False, **options)
+        self.assertEqual(set(only), {'letter_pull', 'letter_push'})
+        # Reference: one word at a time, letter by letter.
+        w.eval()
+        with torch.no_grad():
+            def embed(images):
+                return torch.cat([letter_cells(w.cnn_backbone(images[i:i+1, ..., :16 * n]), n)[0]
+                                  for i, n in enumerate((1, 3, 1))])
+            pull, push = letter_style(embed(rec), embed(real), torch.tensor([2, 2, 2, 3, 4]),
+                                      torch.tensor([1, 2, 2, 2, 3]))
+        w.train()
+        torch.testing.assert_close(only['letter_pull'], pull)
+        torch.testing.assert_close(only['letter_push'], push)
+        only['letter_pull'].backward()
+        self.assertTrue(torch.isfinite(rec.grad).all())
+        self.assertGreater(rec.grad[1].abs().sum().item(), 0)
+        self.assertEqual(rec.grad[0, ..., 16:].count_nonzero().item(), 0)
+        for before, after in zip(stats, w.buffers()):
+            torch.testing.assert_close(before, after)
+        same = reconstruction_losses(real, real, *args, letters=True, word_style=False, **options)
+        self.assertAlmostEqual(same['letter_pull'].item(), 0, places=5)
+        self.assertEqual(same['letter_push'].item(), 0)

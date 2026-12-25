@@ -228,13 +228,15 @@ class AdversarialModel(BaseModel):
             raise ValueError("lambda_wst must be finite and non-negative")
         wst = ScatteringL1(opt.training.get('wst_j', 2), opt.training.get('wst_l', 8)) if wst_weight else None
         rec_weights = {k: float(opt.training.get('lambda_' + k, 0))
-                       for k in ('writer_nce', 'ctc_fm')}
+                       for k in ('writer_nce', 'ctc_fm', 'letter_pull', 'letter_push')}
         temperature = float(opt.training.get('writer_nce_temperature', 0.1))
         if any(v < 0 or not np.isfinite(v) for v in rec_weights.values()):
             raise ValueError("Reconstruction weights must be finite and non-negative")
         if not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("writer_nce_temperature must be finite and positive")
-        rec_metrics = [k for k, v in rec_weights.items() if v]
+        use_letters = rec_weights['letter_pull'] > 0 or rec_weights['letter_push'] > 0
+        # Both letter terms are logged, also when one of them has weight 0.
+        rec_metrics = [k for k, v in rec_weights.items() if v or (use_letters and k.startswith('letter_'))]
         wst_metrics = ['wst_s1', 'wst_s2', 'wst_total'] if wst is not None else []
         self.averager_meters = AverageMeterManager(['adv_loss', 'fake_disc_loss',
                                                     'real_disc_loss', 'info_loss',
@@ -282,7 +284,7 @@ class AdversarialModel(BaseModel):
             use_fake_ctc = epoch > warmup
             use_ctc_fm = use_fake_ctc and rec_weights['ctc_fm'] > 0
             use_writer_nce = rec_weights['writer_nce'] > 0
-            need_rec = use_ctc_fm or use_writer_nce or wst is not None
+            need_rec = use_ctc_fm or use_writer_nce or use_letters or wst is not None
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
             for i, (imgs, img_lens, lbs, lb_lens, wids) in enumerate(self.train_loader):
@@ -424,12 +426,13 @@ class AdversarialModel(BaseModel):
                         g_loss = g_loss + wst_weight * wst_total
                         for key, value in zip(wst_metrics, (s1, s2, wst_total)):
                             self.averager_meters.update(key, value.item())
-                    if use_ctc_fm or use_writer_nce:
+                    if use_ctc_fm or use_writer_nce or use_letters:
                         losses = reconstruction_losses(
                             real_imgs, rec[0], real_img_lens, real_lbs, real_lb_lens, opt.char_width,
                             recognizer=self.models.R if use_ctc_fm else None,
-                            writer=self.models.W if use_writer_nce else None,
-                            writer_ids=real_wids, temperature=temperature)
+                            writer=self.models.W if use_writer_nce or use_letters else None,
+                            writer_ids=real_wids, temperature=temperature,
+                            word_style=use_writer_nce, letters=use_letters)
                         for name, value in losses.items():
                             g_loss = g_loss + rec_weights[name] * value
                             self.averager_meters.update(name, value.item())
@@ -461,6 +464,9 @@ class AdversarialModel(BaseModel):
                                  f" WST:{meter_vals['wst_total']:.6f}")
                     if use_writer_nce:
                         info += f" Writer-NCE:{meter_vals['writer_nce']:.5f}"
+                    if use_letters:
+                        info += (f" Letter-pull:{meter_vals['letter_pull']:.4f}"
+                                 f" Letter-push:{meter_vals['letter_push']:.4f}")
                     if use_ctc_fm:
                         info += f" CTC-FM:{meter_vals['ctc_fm']:.5f}"
                     elif rec_weights['ctc_fm']:

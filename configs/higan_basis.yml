@@ -29,6 +29,9 @@ training:
   lambda_ctc_fm: 0.0  # off for now; when > 0, starts after ctc_warmup_epochs
   writer_nce_temperature: 0.1
   lambda_writer_nce: 1.0
+  # Same letter, real vs generated, in the writer network. Both 0.0 gives job 716.
+  lambda_letter_pull: 5.0  # image gradient is about 0.6 of writer_nce at job 716 epoch 19
+  lambda_letter_push: 0.0  # only acts when another writer's letter is closer
   wst_j: 2
   wst_l: 8
   # sampling and saving

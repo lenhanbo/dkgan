@@ -59,6 +59,30 @@ def writer_nce(pred, target, writer_ids, temperature):
     return F.cross_entropy(logits, torch.arange(writer_ids.numel(), device=writer_ids.device))
 
 
+def letter_cells(feature_map, letters):
+    """[batch, letter, dim] from a word feature map. Every letter owns an equal
+    share of the columns, because IAM words are normalized to char_width per letter."""
+    if feature_map.size(-1) % letters:
+        raise ValueError("Feature columns must divide evenly between letters")
+    return feature_map.unflatten(-1, (letters, -1)).mean(-1).permute(0, 3, 1, 2).flatten(2)
+
+
+def letter_style(pred, target, letters, writer_ids):
+    """Style of single letters: pred[i] was generated from the word containing target[i].
+
+    pull: distance to the paired real letter.
+    push: only when the same letter by another writer is closer than the paired
+    one, so writers with a similar style are not driven apart.
+    """
+    target = target.detach()
+    own = F.cosine_similarity(pred, target, dim=-1)
+    others = letters[:, None].eq(letters[None]) & writer_ids[:, None].ne(writer_ids[None])
+    # -1 is the lowest cosine: letters without another writer get no push.
+    closest = (F.normalize(pred, dim=-1) @ F.normalize(target, dim=-1).T
+               ).masked_fill(~others, -1).amax(1)
+    return (1 - own).mean(), (closest - own).clamp(min=0).mean()
+
+
 @contextmanager
 def frozen_eval(*models):
     # G step already freezes parameters. Also protect running statistics.
@@ -73,7 +97,9 @@ def frozen_eval(*models):
 
 
 def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
-                          recognizer=None, writer=None, writer_ids=None, temperature=0.1):
+                          recognizer=None, writer=None, writer_ids=None, temperature=0.1,
+                          word_style=True, letters=False):
+    """With a writer, word_style returns writer_nce and letters returns letter_pull and letter_push."""
     if writer is not None and (writer_ids is None or writer_ids.shape != widths.shape):
         raise ValueError("Writer InfoNCE requires one writer ID per word")
     if real.shape != recon.shape or not torch.equal(widths, lengths * char_width):
@@ -82,6 +108,7 @@ def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
     for i, length in enumerate(lengths.tolist()):
         groups.setdefault(length, []).append(i)
     targets, predictions, grouped_ids, distances = [], [], [], []
+    cells = []  # per width group: generated letters, real letters, labels, writers
     # Crop before either CNN so even boundary features ignore batch padding.
     with frozen_eval(recognizer, writer):
         for n, indices in groups.items():
@@ -90,7 +117,12 @@ def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
             pair = torch.cat((real.detach()[..., :w].index_select(0, idx),
                               recon[..., :w].index_select(0, idx)))
             if writer is not None:
-                features = writer.writer_features(pair, widths.index_select(0, idx).repeat(2))
+                features, style_map = writer.writer_features(
+                    pair, widths.index_select(0, idx).repeat(2), return_map=True)
+                if letters:
+                    ref, pred = letter_cells(style_map, n).flatten(0, 1).chunk(2)
+                    cells.append((pred, ref, labels.index_select(0, idx)[:, :n].flatten(),
+                                  writer_ids.index_select(0, idx).repeat_interleave(n)))
                 ref, pred = features.chunk(2)
                 # Keep the same width-group order for keys, queries and IDs.
                 targets.append(ref.detach())
@@ -107,7 +139,9 @@ def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
     losses = {}
     if distances:
         losses['ctc_fm'] = torch.cat(distances).mean()
-    if targets:
+    if cells:
+        losses['letter_pull'], losses['letter_push'] = letter_style(*map(torch.cat, zip(*cells)))
+    if targets and word_style:
         losses['writer_nce'] = writer_nce(torch.cat(predictions), torch.cat(targets),
                                           torch.cat(grouped_ids), temperature)
     return losses

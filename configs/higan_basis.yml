@@ -33,6 +33,7 @@ training:
   # Starts after ctc_warmup_epochs, like the generator CTC.
   lambda_letter_pull: 5.0  # image gradient is about 0.6 of writer_nce at job 716 epoch 19
   lambda_letter_push: 0.0  # only acts when another writer's letter is closer
+  letter_align: 'ctc'  # find each letter with the recognizer; 'equal' = 16 px per letter
   wst_j: 2
   wst_l: 8
   # sampling and saving

@@ -161,3 +161,50 @@ class ReconstructionTests(unittest.TestCase):
         same = reconstruction_losses(real, real, *args, letters=True, word_style=False, **options)
         self.assertAlmostEqual(same['letter_pull'].item(), 0, places=5)
         self.assertEqual(same['letter_push'].item(), 0)
+
+    def test_ctc_positions_pair_shifted_letters(self):
+        # Two letters, four columns. The second letter sits in column 3 of the
+        # real word and in column 2 of the generated one.
+        real = torch.tensor([[1., 0, 0, 5]]).view(1, 1, 1, 4)
+        generated = torch.tensor([[1., 0, 5, 0]]).view(1, 1, 1, 4)
+        def reads(columns):
+            logits = torch.full((1, 4, 3), -20.)
+            for t, token in enumerate(columns):
+                logits[0, t, token] = 20.
+            return ctc_weights(logits, torch.tensor([[1, 2]]))
+        a = letter_cells(real, 2, reads([1, 0, 0, 2]))
+        b = letter_cells(generated, 2, reads([1, 0, 2, 0]))
+        torch.testing.assert_close(a, b)
+        torch.testing.assert_close(a.flatten(), torch.tensor([1., 5.]))
+        with self.assertRaises(ValueError):
+            letter_cells(real, 2, torch.ones(1, 2, 3))
+
+    def test_letter_loss_with_aligner(self):
+        r = Recognizer(5, rnn_depth=0, norm='bn').requires_grad_(False)
+        w = WriterIdentifier(norm='bn').requires_grad_(False)
+        stats = [v.clone() for m in (r, w) for v in m.buffers()]
+        real = torch.randn(2, 1, 32, 48)
+        rec = torch.randn_like(real, requires_grad=True)
+        labels = torch.tensor([[2, 0, 0], [2, 2, 3]])
+        args = (torch.tensor([16, 48]), labels, torch.tensor([1, 3]), 16)
+        loss = reconstruction_losses(real, rec, *args, writer=w, writer_ids=torch.tensor([1, 2]),
+                                     word_style=False, letters=True, aligner=r)
+        self.assertEqual(set(loss), {'letter_pull', 'letter_push'})
+        r.eval(), w.eval()
+        with torch.no_grad():
+            def embed(images):
+                out = []
+                for i, n in enumerate((1, 3)):
+                    x = images[i:i+1, ..., :16 * n]
+                    where = ctc_weights(r(x, return_features=True)[0][:, :2 * n], labels[i:i+1, :n])
+                    out.append(letter_cells(w.cnn_backbone(x), n, where)[0])
+                return torch.cat(out)
+            pull, _ = letter_style(embed(rec), embed(real), torch.tensor([2, 2, 2, 3]),
+                                   torch.tensor([1, 2, 2, 2]))
+        r.train(), w.train()
+        torch.testing.assert_close(loss['letter_pull'], pull)
+        loss['letter_pull'].backward()
+        self.assertTrue(torch.isfinite(rec.grad).all())
+        self.assertGreater(rec.grad.abs().sum().item(), 0)
+        for before, after in zip(stats, (v for m in (r, w) for v in m.buffers())):
+            torch.testing.assert_close(before, after)

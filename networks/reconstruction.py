@@ -59,9 +59,17 @@ def writer_nce(pred, target, writer_ids, temperature):
     return F.cross_entropy(logits, torch.arange(writer_ids.numel(), device=writer_ids.device))
 
 
-def letter_cells(feature_map, letters):
-    """[batch, letter, dim] from a word feature map. Every letter owns an equal
-    share of the columns, because IAM words are normalized to char_width per letter."""
+def letter_cells(feature_map, letters, weights=None):
+    """[batch, letter, dim] from a word feature map.
+
+    weights: ctc_weights [batch, letter, column], one column per feature column.
+    Without them every letter owns an equal share of the columns, because IAM
+    words are normalized to char_width per letter.
+    """
+    if weights is not None:
+        if weights.shape != (feature_map.size(0), letters, feature_map.size(-1)):
+            raise ValueError("Letter weights must match the feature columns")
+        return torch.einsum('bcht,blt->blch', feature_map, weights.to(feature_map)).flatten(2)
     if feature_map.size(-1) % letters:
         raise ValueError("Feature columns must divide evenly between letters")
     return feature_map.unflatten(-1, (letters, -1)).mean(-1).permute(0, 3, 1, 2).flatten(2)
@@ -98,8 +106,12 @@ def frozen_eval(*models):
 
 def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
                           recognizer=None, writer=None, writer_ids=None, temperature=0.1,
-                          word_style=True, letters=False):
-    """With a writer, word_style returns writer_nce and letters returns letter_pull and letter_push."""
+                          word_style=True, letters=False, aligner=None):
+    """With a writer, word_style returns writer_nce and letters returns letter_pull and letter_push.
+
+    aligner: recognizer that locates the letters by CTC, separately in the real
+    and the generated word. None uses equal cells.
+    """
     if writer is not None and (writer_ids is None or writer_ids.shape != widths.shape):
         raise ValueError("Writer InfoNCE requires one writer ID per word")
     if real.shape != recon.shape or not torch.equal(widths, lengths * char_width):
@@ -110,7 +122,7 @@ def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
     targets, predictions, grouped_ids, distances = [], [], [], []
     cells = []  # per width group: generated letters, real letters, labels, writers
     # Crop before either CNN so even boundary features ignore batch padding.
-    with frozen_eval(recognizer, writer):
+    with frozen_eval(recognizer, writer, aligner):
         for n, indices in groups.items():
             idx = torch.tensor(indices, device=real.device)
             w = n * char_width
@@ -120,7 +132,13 @@ def reconstruction_losses(real, recon, widths, labels, lengths, char_width,
                 features, style_map = writer.writer_features(
                     pair, widths.index_select(0, idx).repeat(2), return_map=True)
                 if letters:
-                    ref, pred = letter_cells(style_map, n).flatten(0, 1).chunk(2)
+                    where = None
+                    if aligner is not None:
+                        with torch.no_grad():
+                            logits, _ = aligner(pair, return_features=True)
+                        where = ctc_weights(logits[:, :w // aligner.len_scale],
+                                            labels.index_select(0, idx)[:, :n].repeat(2, 1))
+                    ref, pred = letter_cells(style_map, n, where).flatten(0, 1).chunk(2)
                     cells.append((pred, ref, labels.index_select(0, idx)[:, :n].flatten(),
                                   writer_ids.index_select(0, idx).repeat_interleave(n)))
                 ref, pred = features.chunk(2)

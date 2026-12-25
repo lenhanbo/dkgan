@@ -235,6 +235,9 @@ class AdversarialModel(BaseModel):
         if not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("writer_nce_temperature must be finite and positive")
         letter_weight = rec_weights['letter_pull'] > 0 or rec_weights['letter_push'] > 0
+        letter_align = opt.training.get('letter_align', 'equal')
+        if letter_align not in ('equal', 'ctc'):
+            raise ValueError("letter_align must be 'equal' or 'ctc'")
         # Both letter terms are logged, also when one of them has weight 0.
         rec_metrics = [k for k, v in rec_weights.items() if v or (letter_weight and k.startswith('letter_'))]
         wst_metrics = ['wst_s1', 'wst_s2', 'wst_total'] if wst is not None else []
@@ -434,7 +437,8 @@ class AdversarialModel(BaseModel):
                             recognizer=self.models.R if use_ctc_fm else None,
                             writer=self.models.W if use_writer_nce or use_letters else None,
                             writer_ids=real_wids, temperature=temperature,
-                            word_style=use_writer_nce, letters=use_letters)
+                            word_style=use_writer_nce, letters=use_letters,
+                            aligner=self.models.R if use_letters and letter_align == 'ctc' else None)
                         for name, value in losses.items():
                             g_loss = g_loss + rec_weights[name] * value
                             self.averager_meters.update(name, value.item())

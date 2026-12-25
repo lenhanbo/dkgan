@@ -234,9 +234,9 @@ class AdversarialModel(BaseModel):
             raise ValueError("Reconstruction weights must be finite and non-negative")
         if not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("writer_nce_temperature must be finite and positive")
-        use_letters = rec_weights['letter_pull'] > 0 or rec_weights['letter_push'] > 0
+        letter_weight = rec_weights['letter_pull'] > 0 or rec_weights['letter_push'] > 0
         # Both letter terms are logged, also when one of them has weight 0.
-        rec_metrics = [k for k, v in rec_weights.items() if v or (use_letters and k.startswith('letter_'))]
+        rec_metrics = [k for k, v in rec_weights.items() if v or (letter_weight and k.startswith('letter_'))]
         wst_metrics = ['wst_s1', 'wst_s2', 'wst_total'] if wst is not None else []
         self.averager_meters = AverageMeterManager(['adv_loss', 'fake_disc_loss',
                                                     'real_disc_loss', 'info_loss',
@@ -284,6 +284,8 @@ class AdversarialModel(BaseModel):
             use_fake_ctc = epoch > warmup
             use_ctc_fm = use_fake_ctc and rec_weights['ctc_fm'] > 0
             use_writer_nce = rec_weights['writer_nce'] > 0
+            # Wait with CTC: single letters need a writer network that has learned some style.
+            use_letters = use_fake_ctc and letter_weight
             need_rec = use_ctc_fm or use_writer_nce or use_letters or wst is not None
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
@@ -467,6 +469,8 @@ class AdversarialModel(BaseModel):
                     if use_letters:
                         info += (f" Letter-pull:{meter_vals['letter_pull']:.4f}"
                                  f" Letter-push:{meter_vals['letter_push']:.4f}")
+                    elif letter_weight:
+                        info += " Letter:OFF"
                     if use_ctc_fm:
                         info += f" CTC-FM:{meter_vals['ctc_fm']:.5f}"
                     elif rec_weights['ctc_fm']:
@@ -475,7 +479,7 @@ class AdversarialModel(BaseModel):
 
                     if self.writer:
                         for key, val in meter_vals.items():
-                            if not use_fake_ctc and key in ('gp_ctc', 'fake_ctc_loss', 'ctc_fm'):
+                            if not use_fake_ctc and key in ('gp_ctc', 'fake_ctc_loss', 'ctc_fm', 'letter_pull', 'letter_push'):
                                 continue
                             self.writer.add_scalar('loss/%s' % key, val, iter_count + 1)
 

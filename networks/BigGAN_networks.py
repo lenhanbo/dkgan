@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from . import BigGAN_layers as layers
 from .local_style import ChannelModulation, LocalModulation, StyleBasis
+from .pen import pen_npr
 from networks.utils import init_weights, _len2mask, make_one_hot
 
 # Architectures for G
@@ -382,7 +383,8 @@ class Discriminator(nn.Module):
                  D_kernel_size=3, D_attn='64', n_class=1000,
                  num_D_SVs=1, num_D_SV_itrs=1, D_activation=nn.ReLU(inplace=False),
                  SN_eps=1e-12, output_dim=1, D_fp16=False,
-                 init='ortho', D_param='SN', bn_linear='embed', input_nc=3, one_hot=False):
+                 init='ortho', D_param='SN', bn_linear='embed', input_nc=3, one_hot=False,
+                 pen_npr=False):
         super(Discriminator, self).__init__()
         self.name = 'D'
         # one_hot representation
@@ -410,7 +412,9 @@ class Discriminator(nn.Module):
         # Fp16?
         self.fp16 = D_fp16
         # Architecture
-        self.arch = D_arch(self.ch, self.attention, input_nc)[resolution]
+        # Also show D how the ink changes along the pen stroke (one more input channel)
+        self.pen_npr = pen_npr
+        self.arch = D_arch(self.ch, self.attention, input_nc + int(pen_npr))[resolution]
 
         # Which convs, batchnorms, and linear layers to use
         # No option to turn off SN in D right now
@@ -468,7 +472,20 @@ class Discriminator(nn.Module):
         if self.init != 'none':
             self = init_weights(self, self.init)
 
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # A checkpoint without the stroke map gets zero weights for it, so its scores do not change.
+        if self.pen_npr:
+            for name in ('conv1', 'conv_sc'):
+                key = f'{prefix}blocks.0.0.{name}.weight'
+                new = getattr(self.blocks[0][0], name).weight
+                old = state_dict.get(key)
+                if old is not None and old.size(1) == new.size(1) - 1:
+                    state_dict[key] = torch.cat((old, torch.zeros_like(old[:, :1])), 1)
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
     def forward(self, x, x_lens=None, y_lens=None, **kwargs):
+        if self.pen_npr:
+            x = torch.cat((x, pen_npr(x, x_lens)), 1)
         # print('Discriminator y:', y)
         # Stick x into h for cleaner for loops without flow control
         h = x

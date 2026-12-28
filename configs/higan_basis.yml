@@ -31,7 +31,7 @@ training:
   lambda_writer_nce: 1.0
   # Same letter, real vs generated, in the writer network. Both 0.0 gives job 716.
   # Starts after ctc_warmup_epochs, like the generator CTC.
-  lambda_letter_pull: 5.0  # image gradient is about 0.6 of writer_nce at job 716 epoch 19
+  lambda_letter_pull: 0.0  # off for now; 5.0 gives an image gradient of about 0.6 of writer_nce at job 716 epoch 19
   lambda_letter_push: 0.0  # only acts when another writer's letter is closer
   letter_align: 'ctc'  # find each letter with the recognizer; 'equal' = 16 px per letter
   wst_j: 2
@@ -119,6 +119,7 @@ DiscModel:
   bn_linear: 'SN'
   input_nc: 1
   one_hot: true
+  pen_npr: true  # D also sees ink changes along the stroke; false gives job 716
 
 
 OcrModel:

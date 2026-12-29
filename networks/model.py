@@ -147,6 +147,8 @@ class AdversarialModel(BaseModel):
         self.noise_dim = self.opt.GenModel.style_dim - self.opt.EncModel.style_dim
 
         generator = Generator(**opt.GenModel).to(device)
+        if generator.seed_style is not None and generator.z_chunk_size != self.noise_dim:
+            raise ValueError("seed_from_style needs the first generator chunk to be exactly the noise")
         style_encoder = StyleEncoder(**opt.EncModel).to(device)
         writer_identifier = WriterIdentifier(**opt.WidModel).to(device)
         discriminator = Discriminator(**opt.DiscModel).to(device)

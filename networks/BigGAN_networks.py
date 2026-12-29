@@ -41,7 +41,7 @@ class Generator(nn.Module):
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
                  one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
                  local_routing='spatial', basis_count=0, basis_gain=False, basis_sizes=None,
-                 basis_spatial=False):
+                 basis_spatial=False, seed_from_style=False, seed_noise=0.1):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -265,6 +265,21 @@ class Generator(nn.Module):
                 stage[0].basis1.enable_spatial(basis_spatial)
                 stage[0].basis2.enable_spatial(basis_spatial)
 
+        self.seed_style = None
+        if seed_from_style:
+            if not (self.hier and first_layer and one_hot and one_hot_k == 1):
+                raise ValueError("seed_from_style requires hierarchical first-layer HiGAN with one_hot_k=1")
+            if not 0 <= seed_noise < float('inf'):
+                raise ValueError("seed_noise must be finite and non-negative")
+            # Do not shift the random numbers used to initialise the other networks.
+            with torch.random.fork_rng(devices=[]):
+                self.seed_style = self.which_linear(self.dim_z - self.z_chunk_size, self.z_chunk_size)
+                # Unit-variance styles start with unit-variance weights, like the noise they replace.
+                nn.init.orthogonal_(self.seed_style.weight)
+                nn.init.zeros_(self.seed_style.bias)
+            # Saved with the weights, so evaluation uses the noise size of the training run.
+            self.register_buffer('seed_noise', torch.tensor(float(seed_noise)))
+
         self.local_style = local_style
         if local_style:
             if self.arch['out_channels'] != [128, 64, 64]:
@@ -292,6 +307,11 @@ class Generator(nn.Module):
                 ys = [torch.cat([y.type(torch.float32), item], 1) for item in zs[1:]]
         else:
             ys = [y] * len(self.blocks)
+        if self.seed_style is not None:
+            # The writer style says how much of each letter pattern to use, the noise only
+            # shifts it a little. self.linear is linear, so this equals
+            # patterns(style) + seed_noise * patterns(noise) for every letter.
+            z = self.seed_style(torch.cat(zs[1:], 1)) + self.seed_noise * z
         # This is the change we made to the Big-GAN generator architecture.
         # The input goes into classes go into the first layer only.
         if self.first_layer:

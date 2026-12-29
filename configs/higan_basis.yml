@@ -106,6 +106,10 @@ GenModel:
   one_hot: true
   first_layer: true
   one_hot_k: 1
+  # The writer style, not the noise, sets how the 32 patterns of each letter are mixed in the first layer.
+  # The noise is only added on top, seed_noise times as large. false gives the runs before this change.
+  seed_from_style: true
+  seed_noise: 0.1
 
 
 DiscModel:

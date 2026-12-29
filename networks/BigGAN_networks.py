@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import BigGAN_layers as layers
+from .letter_context import LetterContext
 from .local_style import ChannelModulation, LocalModulation, StyleBasis
 from .pen import pen_npr
 from networks.utils import init_weights, _len2mask, make_one_hot
@@ -41,7 +42,7 @@ class Generator(nn.Module):
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
                  one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
                  local_routing='spatial', basis_count=0, basis_gain=False, basis_sizes=None,
-                 basis_spatial=False):
+                 basis_spatial=False, letter_context=False):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -275,6 +276,14 @@ class Generator(nn.Module):
             for stage, channels in zip(self.blocks, self.arch['out_channels']):
                 stage[0].local = modules[local_routing](channels)
 
+        self.letter_context = None
+        if letter_context:
+            if not first_layer or not one_hot:
+                raise ValueError("letter_context requires one-hot letters in the first layer")
+            # Keep the same random start of all other weights for same-seed ablations.
+            with torch.random.fork_rng(devices=[]):
+                self.letter_context = LetterContext(n_class, self.linear.out_features)
+
     # Note on this forward function: we pass in a y vector which has
     # already been passed through G.shared to enable easy class-wise
     # interpolation later. If we passed in the one-hot and then ran it through
@@ -294,6 +303,7 @@ class Generator(nn.Module):
             ys = [y] * len(self.blocks)
         # This is the change we made to the Big-GAN generator architecture.
         # The input goes into classes go into the first layer only.
+        labels = y
         if self.first_layer:
             if self.one_hot:
                 # y = F.one_hot(y, self.n_classes).float().to(y.device)
@@ -325,6 +335,8 @@ class Generator(nn.Module):
         # print('z', z.abs().mean([1, 2]))
         # print('z00', z[0, 0].cpu().numpy().tolist())
         h = self.linear(z)
+        if self.letter_context is not None:
+            h = h + self.letter_context(labels, y_lens)
         # print('h.shape', h.shape)
         # print('h.shape', h.abs().mean([1, 2]))
         # Reshape - when y is not a single class value but rather an array of classes, the reshape is needed to create

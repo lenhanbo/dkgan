@@ -105,6 +105,7 @@ def configure_basis_checkpoint(cfg, checkpoint):
     cfg.GenModel.basis_spatial = spatial is not None
     if spatial is not None and spatial.shape[1:] == (1, 7, 7):
         cfg.GenModel.basis_spatial = 'dw7'
+    cfg.GenModel.letter_context = 'letter_context.out.weight' in weights
 
 
 class StyleBasis(nn.Module):

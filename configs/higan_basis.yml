@@ -71,7 +71,6 @@ test:
 # network configuration
 
 GenModel:
-  letter_context: true  # Each letter seed also sees the letter before and after; false gives job 1041
   basis_spatial: true  # Full 3x3 convolution + sigmoid in GBlocks 2 and 3
   basis_gain: true  # Set false for the original basis-only checkpoint
   basis_count: 7

@@ -8,7 +8,7 @@ import torch
 from lib.utils import yaml2config
 from networks.BigGAN_networks import Generator
 from networks.local_style import configure_basis_checkpoint
-from tests.test_generator_padding import PaddingTests
+from tests import test_generator_padding
 
 
 def generator(**changes):
@@ -39,7 +39,7 @@ class SeedStyleTests(unittest.TestCase):
         patterns = g.linear.W_().view(-1, 81, 32)
         mix = g.seed_style(self.style)
         for word in range(2):
-            for k, letter in enumerate(self.letters[word]):
+            for k, letter in enumerate(self.letters[word] - 1):  # label 0 is the CTC blank
                 expected = patterns[:, letter] @ mix[word] + 0.1 * patterns[:, letter] @ self.noise[word]
                 torch.testing.assert_close(seed[word, k], expected + g.linear.bias, atol=1e-6, rtol=1e-4)
 
@@ -65,7 +65,7 @@ class SeedStyleTests(unittest.TestCase):
             for name, module in g.named_modules():
                 if name.endswith('.spatial_gate'):
                     module.weight.normal_(0, 0.02)
-        PaddingTests._run_case(self, False, basis_count=7, model=g)
+        test_generator_padding.PaddingTests._run_case(self, False, basis_count=7, model=g)
         self.assertGreater(g.seed_style.weight.grad.norm().item(), 0)
 
     def test_switch_keeps_the_other_weights_and_random_state(self):

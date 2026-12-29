@@ -48,15 +48,65 @@ def ctc_weights(logits, labels):
     return (scores - scores.logsumexp(-1, keepdim=True)).exp()
 
 
-def writer_nce(pred, target, writer_ids, temperature):
-    """One paired real key per query. Exclude all other words by the same writer."""
+def writer_nce(pred, target, writer_ids, temperature, keep=None, detach=True):
+    """One paired real key per query. Exclude all other words by the same writer.
+
+    keep: mask of the queries that count. detach=False also trains the keys.
+    """
     if temperature <= 0:
         raise ValueError("Temperature must be positive")
-    similarities = F.normalize(pred, dim=-1) @ F.normalize(target.detach(), dim=-1).T
+    if detach:
+        target = target.detach()
+    similarities = F.normalize(pred, dim=-1) @ F.normalize(target, dim=-1).T
     exclude = writer_ids[:, None].eq(writer_ids[None, :])
     exclude.fill_diagonal_(False)
     logits = (similarities / temperature).masked_fill(exclude, float('-inf'))
-    return F.cross_entropy(logits, torch.arange(writer_ids.numel(), device=writer_ids.device))
+    labels = torch.arange(writer_ids.numel(), device=writer_ids.device)
+    if keep is not None:
+        if not keep.any():
+            return pred.sum() * 0
+        logits, labels = logits[keep], labels[keep]
+    return F.cross_entropy(logits, labels)
+
+
+def real_word_nce(writer, words, others, writer_ids, temperature, keep):
+    """Train the writer network on real words: two different words by one hand are a pair.
+
+    words and others are (images, widths). One pass, so both share the batch statistics.
+    Returns the loss and the features of words, for the writer classifier.
+    """
+    width = max(images.size(-1) for images, _ in (words, others))
+    images = torch.cat([F.pad(x, (0, width - x.size(-1)), value=-1.) for x, _ in (words, others)])
+    features, keys = writer.writer_features(images, torch.cat((words[1], others[1]))).chunk(2)
+    return writer_nce(features, keys, writer_ids, temperature, keep, detach=False), features
+
+
+def word_features(writer, *sets):
+    """Writer features of each (images, widths), every word cropped to its own width."""
+    groups = {}
+    for s, (_, widths) in enumerate(sets):
+        for i, width in enumerate(widths.tolist()):
+            groups.setdefault(width, []).append((s, i))
+    out = [[None] * len(widths) for _, widths in sets]
+    with frozen_eval(writer):
+        for width, members in groups.items():
+            images = torch.stack([sets[s][0][i, ..., :width] for s, i in members])
+            lens = torch.full((len(members),), width, device=images.device)
+            for (s, i), feature in zip(members, writer.writer_features(images, lens)):
+                out[s][i] = feature
+    return [torch.stack(rows) for rows in out]
+
+
+def other_word_nce(writer, others, generated, writer_ids, temperature, min_width):
+    """Supervise G with a real word by the writer that G was not shown.
+
+    others: (images, widths) of the real words. generated: list of (images, widths),
+    row i written in the style of writer i. Copying the reference is not enough here.
+    """
+    keys, *queries = word_features(writer, others, *generated)
+    losses = [writer_nce(query, keys, writer_ids, temperature, widths >= min_width)
+              for query, (_, widths) in zip(queries, generated)]
+    return torch.stack(losses).mean()
 
 
 def letter_cells(feature_map, letters, weights=None):

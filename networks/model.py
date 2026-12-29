@@ -23,7 +23,8 @@ from networks.module import Recognizer, WriterIdentifier, StyleEncoder
 from lib.datasets import get_dataset, get_collect_fn, Hdf5Dataset
 from lib.alphabet import strLabelConverter, get_lexicon, get_true_alphabet, Alphabets
 from lib.utils import get_logger, AverageMeterManager, option_to_string
-from networks.reconstruction import reconstruction_losses
+from lib.pairs import MIN_LETTERS, WriterPairs
+from networks.reconstruction import other_word_nce, real_word_nce, reconstruction_losses
 from networks.wst_loss import ScatteringL1
 from networks.rand_dist import prepare_z_dist, prepare_y_dist
 
@@ -191,11 +192,26 @@ class AdversarialModel(BaseModel):
                                 seed=self.opt.seed)
         self.y = prepare_y_dist(opt.training.batch_size, len(self.lexicon), "cpu", seed=self.opt.seed)
 
+        nce_target = opt.training.get('writer_nce_target', 'same')
+        if nce_target not in ('same', 'other'):
+            raise ValueError("writer_nce_target must be 'same' or 'other'")
+        real_nce_weight = float(opt.training.get('lambda_writer_nce_real', 0))
+        if real_nce_weight < 0 or not np.isfinite(real_nce_weight):
+            raise ValueError("lambda_writer_nce_real must be finite and non-negative")
+        use_real_nce = real_nce_weight > 0
+        use_other_nce = nce_target == 'other' and float(opt.training.get('lambda_writer_nce', 0)) > 0
+        need_pairs = use_real_nce or use_other_nce
+        train_set = get_dataset(opt.dataset, opt.training.dset_split)
+        if need_pairs:
+            if opt.training.sort_input:
+                raise ValueError("Writer pairs do not support training.sort_input")
+            train_set = WriterPairs(train_set)
+        min_width = MIN_LETTERS * opt.char_width
         self.train_loader = DataLoader(
-            get_dataset(opt.dataset, opt.training.dset_split),
+            train_set,
             batch_size=opt.training.batch_size,
             shuffle=True,
-            collate_fn=self.collect_fn,
+            collate_fn=WriterPairs.collect_fn if need_pairs else self.collect_fn,
             num_workers=opt.training.get("workers", 2),
             drop_last=True
         )
@@ -240,6 +256,8 @@ class AdversarialModel(BaseModel):
             raise ValueError("letter_align must be 'equal' or 'ctc'")
         # Both letter terms are logged, also when one of them has weight 0.
         rec_metrics = [k for k, v in rec_weights.items() if v or (letter_weight and k.startswith('letter_'))]
+        if use_real_nce:
+            rec_metrics.append('writer_nce_real')
         wst_metrics = ['wst_s1', 'wst_s2', 'wst_total'] if wst is not None else []
         self.averager_meters = AverageMeterManager(['adv_loss', 'fake_disc_loss',
                                                     'real_disc_loss', 'info_loss',
@@ -292,13 +310,15 @@ class AdversarialModel(BaseModel):
             need_rec = use_ctc_fm or use_writer_nce or use_letters or wst is not None
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
-            for i, (imgs, img_lens, lbs, lb_lens, wids) in enumerate(self.train_loader):
+            for i, (imgs, img_lens, lbs, lb_lens, wids, *others) in enumerate(self.train_loader):
                 #############################
                 # Prepare inputs & Network Forward
                 #############################
                 self.set_mode('train')
                 real_imgs, real_img_lens, real_wids = imgs.to(device), img_lens.to(device), wids.to(device)
                 real_lbs, real_lb_lens = lbs.to(device), lb_lens.to(device)
+                # Another real word by each writer: (images, widths), empty when no loss needs it.
+                others = [v.to(device) for v in others]
 
                 #############################
                 # Optimizing Recognizer & Writer Identifier & Discriminator
@@ -314,7 +334,15 @@ class AdversarialModel(BaseModel):
                 self.averager_meters.update('real_ctc_loss', real_ctc_loss.item())
 
                 clip_imgs, clip_img_lens = rand_clip(real_imgs, real_img_lens)
-                real_wid_logits = self.models.W(clip_imgs, clip_img_lens)
+                real_nce = real_imgs.new_zeros(())
+                if use_real_nce:
+                    real_nce, wid_features = real_word_nce(
+                        self.models.W, (clip_imgs, clip_img_lens), rand_clip(*others), real_wids,
+                        temperature, real_img_lens >= min_width)
+                    real_wid_logits = self.models.W.linear_wid(wid_features)
+                    self.averager_meters.update('writer_nce_real', real_nce.item())
+                else:
+                    real_wid_logits = self.models.W(clip_imgs, clip_img_lens)
                 real_wid_loss = self.classify_loss(real_wid_logits, real_wids)
                 self.averager_meters.update('real_wid_loss', real_wid_loss.item())
 
@@ -341,7 +369,7 @@ class AdversarialModel(BaseModel):
                 self.averager_meters.update('real_disc_loss', real_disc_loss.item())
                 self.averager_meters.update('fake_disc_loss', fake_disc_loss.item())
 
-                d_loss = real_ctc_loss + disc_loss + real_wid_loss
+                d_loss = real_ctc_loss + disc_loss + real_wid_loss + real_nce_weight * real_nce
                 if not torch.isfinite(d_loss):
                     raise FloatingPointError(f"Non-finite discriminator loss at iteration {iter_count}")
                 d_loss.backward()
@@ -431,13 +459,21 @@ class AdversarialModel(BaseModel):
                         g_loss = g_loss + wst_weight * wst_total
                         for key, value in zip(wst_metrics, (s1, s2, wst_total)):
                             self.averager_meters.update(key, value.item())
-                    if use_ctc_fm or use_writer_nce or use_letters:
+                    if use_writer_nce and use_other_nce:
+                        # Both the new word and the rewritten one, against a word G has not seen.
+                        nce = other_word_nce(
+                            self.models.W, others, [(style_imgs, style_img_lens), (rec[0], real_img_lens)],
+                            real_wids, temperature, min_width)
+                        g_loss = g_loss + rec_weights['writer_nce'] * nce
+                        self.averager_meters.update('writer_nce', nce.item())
+                    use_same_nce = use_writer_nce and not use_other_nce
+                    if use_ctc_fm or use_same_nce or use_letters:
                         losses = reconstruction_losses(
                             real_imgs, rec[0], real_img_lens, real_lbs, real_lb_lens, opt.char_width,
                             recognizer=self.models.R if use_ctc_fm else None,
-                            writer=self.models.W if use_writer_nce or use_letters else None,
+                            writer=self.models.W if use_same_nce or use_letters else None,
                             writer_ids=real_wids, temperature=temperature,
-                            word_style=use_writer_nce, letters=use_letters,
+                            word_style=use_same_nce, letters=use_letters,
                             aligner=self.models.R if use_letters and letter_align == 'ctc' else None)
                         for name, value in losses.items():
                             g_loss = g_loss + rec_weights[name] * value
@@ -470,6 +506,8 @@ class AdversarialModel(BaseModel):
                                  f" WST:{meter_vals['wst_total']:.6f}")
                     if use_writer_nce:
                         info += f" Writer-NCE:{meter_vals['writer_nce']:.5f}"
+                    if use_real_nce:
+                        info += f" Writer-NCE-real:{meter_vals['writer_nce_real']:.5f}"
                     if use_letters:
                         info += (f" Letter-pull:{meter_vals['letter_pull']:.4f}"
                                  f" Letter-push:{meter_vals['letter_push']:.4f}")

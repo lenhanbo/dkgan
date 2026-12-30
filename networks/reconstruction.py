@@ -109,6 +109,35 @@ def other_word_nce(writer, others, generated, writer_ids, temperature, min_width
     return torch.stack(losses).mean()
 
 
+def ink_rows(images, widths, paper=0.15):
+    """Share of the ink of each word in every pixel row, [batch, height].
+
+    Images are 1 on white paper and -1 on black ink. Batch padding is also -1,
+    so columns past the word width must not count. Ink below paper is the grey
+    of the scanned page and counts as zero.
+    """
+    if images.size(1) != 1:
+        raise ValueError("Expected one image channel")
+    ink = (1 - images[:, 0].float()) / 2
+    ink = ink.masked_fill(ink < paper, 0)
+    inside = torch.arange(ink.size(-1), device=ink.device) < widths.to(ink.device)[:, None]
+    rows = (ink * inside[:, None]).sum(-1)
+    return rows / rows.sum(1, keepdim=True).clamp(min=1e-6)
+
+
+def ink_row_loss(pred, target, widths):
+    """Mean number of pixels the ink of pred must move up or down to match target.
+
+    Wasserstein-1 distance between two distributions on a line, which is the
+    area between their cumulative sums (as in scipy.stats.wasserstein_distance).
+    It sees words written too small. The feature losses hardly do.
+    """
+    if pred.shape != target.shape:
+        raise ValueError("Expected the same text and width in both images")
+    gap = ink_rows(pred, widths) - ink_rows(target.detach(), widths)
+    return gap.cumsum(1).abs().sum(1).mean()
+
+
 def letter_cells(feature_map, letters, weights=None):
     """[batch, letter, dim] from a word feature map.
 

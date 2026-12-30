@@ -14,7 +14,7 @@ from tests import test_generator_padding
 
 def generator(**changes):
     options = yaml2config('configs/higan_basis.yml').GenModel
-    options.update(changes)
+    options.update({'seed_from_style': True, **changes})  # off in the config
     return Generator(**options)
 
 

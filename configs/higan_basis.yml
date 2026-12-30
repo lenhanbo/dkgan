@@ -43,6 +43,9 @@ training:
   lambda_letter_pull: 0.0  # off for now; 5.0 gives an image gradient of about 0.6 of writer_nce at job 716 epoch 19
   lambda_letter_push: 0.0  # only acts when another writer's letter is closer
   letter_align: 'ctc'  # find each letter with the recognizer; 'equal' = 16 px per letter
+  # Rewritten word vs the real one: how many pixels the ink must move up or down (Wasserstein-1 over rows).
+  # Against words written too small. 0.0 gives job 1041.
+  lambda_ink_rows: 0.5  # about the gradient of writer_nce on G at job 1041
   wst_j: 2
   wst_l: 8
   # sampling and saving
@@ -112,7 +115,7 @@ GenModel:
   one_hot_k: 1
   # The writer style chooses how the 32 patterns of each letter are mixed in the first layer:
   # normalize(sqrt(share) * normalize(linear(style)) + sqrt(1 - share) * noise). false gives job 1041.
-  seed_from_style: true
+  seed_from_style: false
   seed_style_share: 0.8  # reached after training.seed_ramp_epochs
 
 

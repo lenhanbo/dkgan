@@ -24,7 +24,7 @@ from lib.datasets import get_dataset, get_collect_fn, Hdf5Dataset
 from lib.alphabet import strLabelConverter, get_lexicon, get_true_alphabet, Alphabets
 from lib.utils import get_logger, AverageMeterManager, option_to_string
 from lib.pairs import MIN_LETTERS, WriterPairs
-from networks.reconstruction import other_word_nce, real_word_nce, reconstruction_losses
+from networks.reconstruction import ink_row_loss, other_word_nce, real_word_nce, reconstruction_losses
 from networks.wst_loss import ScatteringL1
 from networks.rand_dist import prepare_z_dist, prepare_y_dist
 
@@ -268,7 +268,7 @@ class AdversarialModel(BaseModel):
             raise ValueError("lambda_wst must be finite and non-negative")
         wst = ScatteringL1(opt.training.get('wst_j', 2), opt.training.get('wst_l', 8)) if wst_weight else None
         rec_weights = {k: float(opt.training.get('lambda_' + k, 0))
-                       for k in ('writer_nce', 'ctc_fm', 'letter_pull', 'letter_push')}
+                       for k in ('writer_nce', 'ctc_fm', 'letter_pull', 'letter_push', 'ink_rows')}
         temperature = float(opt.training.get('writer_nce_temperature', 0.1))
         if any(v < 0 or not np.isfinite(v) for v in rec_weights.values()):
             raise ValueError("Reconstruction weights must be finite and non-negative")
@@ -334,7 +334,8 @@ class AdversarialModel(BaseModel):
             use_writer_nce = rec_weights['writer_nce'] > 0
             # Wait with CTC: single letters need a writer network that has learned some style.
             use_letters = use_fake_ctc and letter_weight
-            need_rec = use_ctc_fm or use_writer_nce or use_letters or wst is not None
+            use_ink_rows = rec_weights['ink_rows'] > 0
+            need_rec = use_ctc_fm or use_writer_nce or use_letters or use_ink_rows or wst is not None
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
             if self.models.G.seed_style is not None:
@@ -491,6 +492,10 @@ class AdversarialModel(BaseModel):
                         g_loss = g_loss + wst_weight * wst_total
                         for key, value in zip(wst_metrics, (s1, s2, wst_total)):
                             self.averager_meters.update(key, value.item())
+                    if use_ink_rows:
+                        ink = ink_row_loss(rec[0], real_imgs, real_img_lens)
+                        g_loss = g_loss + rec_weights['ink_rows'] * ink
+                        self.averager_meters.update('ink_rows', ink.item())
                     if use_writer_nce and use_other_nce:
                         # Both the new word and the rewritten one, against a word G has not seen.
                         nce = other_word_nce(
@@ -538,6 +543,8 @@ class AdversarialModel(BaseModel):
                                  f" WST:{meter_vals['wst_total']:.6f}")
                     if use_writer_nce:
                         info += f" Writer-NCE:{meter_vals['writer_nce']:.5f}"
+                    if use_ink_rows:
+                        info += f" Ink-rows:{meter_vals['ink_rows']:.3f}"
                     if use_real_nce:
                         info += f" Writer-NCE-real:{meter_vals['writer_nce_real']:.5f}"
                     if use_letters:

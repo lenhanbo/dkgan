@@ -45,7 +45,10 @@ training:
   letter_align: 'ctc'  # find each letter with the recognizer; 'equal' = 16 px per letter
   # Rewritten word vs the real one: how many pixels the ink must move up or down (Wasserstein-1 over rows).
   # Against words written too small. 0.0 gives job 1041.
-  lambda_ink_rows: 0.5  # about the gradient of writer_nce on G at job 1041
+  lambda_ink_rows: 0.5  # about half the gradient of writer_nce on G at job 1041
+  # Frequency distribution loss on the picture itself (no CNN features), rewritten word vs the real one.
+  # Sharpness and stroke structure, tolerant to small shifts. 0.0 = run ink_rows.
+  lambda_fdl: 1.0  # as in FW-GAN and SpiS-GAN; about 0.7 of the gradient of writer_nce at job 1041
   wst_j: 2
   wst_l: 8
   # sampling and saving

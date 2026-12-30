@@ -26,6 +26,7 @@ from lib.utils import get_logger, AverageMeterManager, option_to_string
 from lib.pairs import MIN_LETTERS, WriterPairs
 from networks.reconstruction import ink_row_loss, other_word_nce, real_word_nce, reconstruction_losses
 from networks.wst_loss import ScatteringL1
+from networks.fdl import ImageFDL
 from networks.rand_dist import prepare_z_dist, prepare_y_dist
 
 
@@ -268,12 +269,13 @@ class AdversarialModel(BaseModel):
             raise ValueError("lambda_wst must be finite and non-negative")
         wst = ScatteringL1(opt.training.get('wst_j', 2), opt.training.get('wst_l', 8)) if wst_weight else None
         rec_weights = {k: float(opt.training.get('lambda_' + k, 0))
-                       for k in ('writer_nce', 'ctc_fm', 'letter_pull', 'letter_push', 'ink_rows')}
+                       for k in ('writer_nce', 'ctc_fm', 'letter_pull', 'letter_push', 'ink_rows', 'fdl')}
         temperature = float(opt.training.get('writer_nce_temperature', 0.1))
         if any(v < 0 or not np.isfinite(v) for v in rec_weights.values()):
             raise ValueError("Reconstruction weights must be finite and non-negative")
         if not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("writer_nce_temperature must be finite and positive")
+        fdl = ImageFDL().to(self.device) if rec_weights['fdl'] else None
         letter_weight = rec_weights['letter_pull'] > 0 or rec_weights['letter_push'] > 0
         letter_align = opt.training.get('letter_align', 'equal')
         if letter_align not in ('equal', 'ctc'):
@@ -335,7 +337,8 @@ class AdversarialModel(BaseModel):
             # Wait with CTC: single letters need a writer network that has learned some style.
             use_letters = use_fake_ctc and letter_weight
             use_ink_rows = rec_weights['ink_rows'] > 0
-            need_rec = use_ctc_fm or use_writer_nce or use_letters or use_ink_rows or wst is not None
+            need_rec = (use_ctc_fm or use_writer_nce or use_letters or use_ink_rows
+                        or fdl is not None or wst is not None)
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
             if self.models.G.seed_style is not None:
@@ -496,6 +499,10 @@ class AdversarialModel(BaseModel):
                         ink = ink_row_loss(rec[0], real_imgs, real_img_lens)
                         g_loss = g_loss + rec_weights['ink_rows'] * ink
                         self.averager_meters.update('ink_rows', ink.item())
+                    if fdl is not None:
+                        frequency = fdl(rec[0], real_imgs, real_img_lens)
+                        g_loss = g_loss + rec_weights['fdl'] * frequency
+                        self.averager_meters.update('fdl', frequency.item())
                     if use_writer_nce and use_other_nce:
                         # Both the new word and the rewritten one, against a word G has not seen.
                         nce = other_word_nce(
@@ -545,6 +552,8 @@ class AdversarialModel(BaseModel):
                         info += f" Writer-NCE:{meter_vals['writer_nce']:.5f}"
                     if use_ink_rows:
                         info += f" Ink-rows:{meter_vals['ink_rows']:.3f}"
+                    if fdl is not None:
+                        info += f" FDL:{meter_vals['fdl']:.3f}"
                     if use_real_nce:
                         info += f" Writer-NCE-real:{meter_vals['writer_nce_real']:.5f}"
                     if use_letters:

@@ -29,9 +29,9 @@ training:
   lambda_ctc_fm: 0.0  # off for now; when > 0, starts after ctc_warmup_epochs
   writer_nce_temperature: 0.1
   lambda_writer_nce: 1.0
-  # What generated words are compared with: 'other' = a real word by the writer that G has not seen,
-  # 'same' = the reference itself (jobs 716 and 1041).
-  writer_nce_target: 'other'
+  # What generated words are compared with: 'same' = the real word with the same text, which is also
+  # the reference (jobs 716 and 1041), 'other' = a real word by the writer that G has not seen (nce_other).
+  writer_nce_target: 'same'
   # Also train W on real words: two different words by one writer are a pair. 0.0 gives job 1041.
   lambda_writer_nce_real: 1.0
   # Same letter, real vs generated, in the writer network. Both 0.0 gives job 716.

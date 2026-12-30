@@ -11,6 +11,7 @@ training:
   preview_split: 'train'
   epochs: 20
   ctc_warmup_epochs: 3  # Real OCR from epoch 1, generator CTC from epoch 4
+  seed_ramp_epochs: 3  # Letter seeds: noise only in epoch 1, full seed_style_share from epoch 4. 0 = full from epoch 1
   workers: 2
   validate_during_training: true
   auto_eval: false
@@ -34,9 +35,9 @@ training:
   writer_nce_target: 'same'
   # What G reads before it rewrites a real word: 'same' = that word itself (jobs 716, 1041, nce_real),
   # 'other' = another word by the writer, so G cannot copy the word it is compared with.
-  rec_reference: 'other'
+  rec_reference: 'same'
   # Also train W on real words: two different words by one writer are a pair. 0.0 gives job 1041.
-  lambda_writer_nce_real: 1.0
+  lambda_writer_nce_real: 0.0
   # Same letter, real vs generated, in the writer network. Both 0.0 gives job 716.
   # Starts after ctc_warmup_epochs, like the generator CTC.
   lambda_letter_pull: 0.0  # off for now; 5.0 gives an image gradient of about 0.6 of writer_nce at job 716 epoch 19
@@ -109,6 +110,10 @@ GenModel:
   one_hot: true
   first_layer: true
   one_hot_k: 1
+  # The writer style chooses how the 32 patterns of each letter are mixed in the first layer:
+  # normalize(sqrt(share) * normalize(linear(style)) + sqrt(1 - share) * noise). false gives job 1041.
+  seed_from_style: true
+  seed_style_share: 0.8  # reached after training.seed_ramp_epochs
 
 
 DiscModel:

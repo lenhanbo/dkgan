@@ -30,6 +30,11 @@ def G_arch(ch=64, attention='64', ksize='333333', dilation='111111'):
     return arch
 
 
+def normalize_2nd_moment(x, eps=1e-8):
+    """Root mean square 1 for every row, from StyleGAN2-ADA (Karras et al., 2020)."""
+    return x * (x.square().mean(dim=1, keepdim=True) + eps).rsqrt()
+
+
 class Generator(nn.Module):
     def __init__(self, G_ch=64, style_dim=128, bottom_width=4, bottom_height=4, resolution=128,
                  G_kernel_size=3, G_attn='64', n_class=1000,
@@ -41,7 +46,7 @@ class Generator(nn.Module):
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
                  one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
                  local_routing='spatial', basis_count=0, basis_gain=False, basis_sizes=None,
-                 basis_spatial=False):
+                 basis_spatial=False, seed_from_style=False, seed_style_share=0.8):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -265,6 +270,19 @@ class Generator(nn.Module):
                 stage[0].basis1.enable_spatial(basis_spatial)
                 stage[0].basis2.enable_spatial(basis_spatial)
 
+        self.seed_style = None
+        if seed_from_style:
+            if not (self.hier and first_layer and one_hot and one_hot_k == 1):
+                raise ValueError("seed_from_style requires hierarchical first-layer HiGAN with one_hot_k=1")
+            # Do not shift the random numbers used to initialise the other networks.
+            with torch.random.fork_rng(devices=[]):
+                self.seed_style = self.which_linear(self.dim_z - self.z_chunk_size, self.z_chunk_size)
+                nn.init.orthogonal_(self.seed_style.weight)
+                nn.init.zeros_(self.seed_style.bias)
+            # Saved with the weights, so evaluation uses the share of the epoch it evaluates.
+            self.register_buffer('seed_share', torch.tensor(0.))
+            self.set_seed_share(seed_style_share)
+
         self.local_style = local_style
         if local_style:
             if self.arch['out_channels'] != [128, 64, 64]:
@@ -274,6 +292,12 @@ class Generator(nn.Module):
                 raise ValueError(f'Unknown local_routing: {local_routing}')
             for stage, channels in zip(self.blocks, self.arch['out_channels']):
                 stage[0].local = modules[local_routing](channels)
+
+    def set_seed_share(self, share):
+        """Part of the letter seed chosen by the writer style, 0 (all noise) to 1 (no noise)."""
+        if not 0 <= share <= 1:
+            raise ValueError("seed_style_share must be between 0 and 1")
+        self.seed_share.fill_(share)
 
     # Note on this forward function: we pass in a y vector which has
     # already been passed through G.shared to enable easy class-wise
@@ -292,6 +316,13 @@ class Generator(nn.Module):
                 ys = [torch.cat([y.type(torch.float32), item], 1) for item in zs[1:]]
         else:
             ys = [y] * len(self.blocks)
+        if self.seed_style is not None:
+            # The writer style chooses how the patterns of each letter are mixed, the noise varies the choice.
+            # Normalizing the choice first keeps its share of the variance at seed_share: G cannot drown the noise
+            # by growing seed_style. Normalizing the sum gives every letter a seed of full size, as unit noise
+            # does on average.
+            choice = normalize_2nd_moment(self.seed_style(torch.cat(zs[1:], 1)))
+            z = normalize_2nd_moment(self.seed_share.sqrt() * choice + (1 - self.seed_share).sqrt() * z)
         # This is the change we made to the Big-GAN generator architecture.
         # The input goes into classes go into the first layer only.
         if self.first_layer:

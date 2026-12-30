@@ -131,6 +131,14 @@ class BaseModel(object):
         yield NotImplementedError()
 
 
+def ramped_share(epoch, ramp_epochs, share):
+    """0 in epoch 1, then a straight line up to share in epoch ramp_epochs + 1.
+
+    Before the encoder has learned anything it gives all writers the same style, so they would share one seed.
+    """
+    return share * min(1., (epoch - 1) / ramp_epochs) if ramp_epochs else share
+
+
 class AdversarialModel(BaseModel):
     def __init__(self, opt, log_root='./'):
         super(AdversarialModel, self).__init__(opt, log_root)
@@ -147,6 +155,8 @@ class AdversarialModel(BaseModel):
         self.noise_dim = self.opt.GenModel.style_dim - self.opt.EncModel.style_dim
 
         generator = Generator(**opt.GenModel).to(device)
+        if generator.seed_style is not None and generator.z_chunk_size != self.noise_dim:
+            raise ValueError("seed_from_style needs the first generator chunk to be exactly the noise")
         style_encoder = StyleEncoder(**opt.EncModel).to(device)
         writer_identifier = WriterIdentifier(**opt.WidModel).to(device)
         discriminator = Discriminator(**opt.DiscModel).to(device)
@@ -283,6 +293,9 @@ class AdversarialModel(BaseModel):
         warmup = opt.training.get('ctc_warmup_epochs', 0)
         if type(warmup) is not int or warmup < 0:
             raise ValueError("training.ctc_warmup_epochs must be a non-negative integer")
+        seed_ramp = opt.training.get('seed_ramp_epochs', 0)
+        if type(seed_ramp) is not int or seed_ramp < 0:
+            raise ValueError("training.seed_ramp_epochs must be a non-negative integer")
         ctc_len_scale = 8
         history = []
         iter_count = 0
@@ -324,6 +337,10 @@ class AdversarialModel(BaseModel):
             need_rec = use_ctc_fm or use_writer_nce or use_letters or wst is not None
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
+            if self.models.G.seed_style is not None:
+                share = ramped_share(epoch, seed_ramp, opt.GenModel.get('seed_style_share', 0.8))
+                self.models.G.set_seed_share(share)
+                self.print(f"Epoch {epoch} | Letter seeds: {share:.0%} writer style, {1 - share:.0%} noise")
             for i, (imgs, img_lens, lbs, lb_lens, wids, *others) in enumerate(self.train_loader):
                 #############################
                 # Prepare inputs & Network Forward

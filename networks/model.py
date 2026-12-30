@@ -166,9 +166,11 @@ class AdversarialModel(BaseModel):
         return self.models.E(images, widths, self.models.W.cnn_backbone,
                              vae_mode=training, return_local=True, trace=trace)
 
-    def generate_training_pair(self, images, widths, labels, lengths, reconstruct=None):
+    def generate_training_pair(self, images, widths, labels, lengths, reconstruct=None, others=None):
         # Only reference generation uses local conditioning. E(fake) for
         # latent reconstruction still returns the original global mean.
+        # others: (images, widths) of another word by each writer. The words in reconstruct are then
+        # written from these, so G never sees the image they are compared with.
         z = self.z.sample_()
         random_images = self.models.G(z, labels, lengths)
         (style, mu, logvar), local = self.encode_reference(images, widths, training=True)
@@ -176,6 +178,9 @@ class AdversarialModel(BaseModel):
         latent = torch.cat((noise, style), -1)
         conditioned = self.models.G(latent, labels, lengths, local)
         if reconstruct is not None:
+            if others is not None:
+                (style, _, _), local = self.encode_reference(*others, training=True)
+                latent = torch.cat((noise, style), -1)
             rec = self.models.G(latent, *reconstruct, local)
             return random_images, conditioned, mu, logvar, z, rec
         return random_images, conditioned, mu, logvar, z
@@ -200,7 +205,16 @@ class AdversarialModel(BaseModel):
             raise ValueError("lambda_writer_nce_real must be finite and non-negative")
         use_real_nce = real_nce_weight > 0
         use_other_nce = nce_target == 'other' and float(opt.training.get('lambda_writer_nce', 0)) > 0
-        need_pairs = use_real_nce or use_other_nce
+        rec_reference = opt.training.get('rec_reference', 'same')
+        if rec_reference not in ('same', 'other'):
+            raise ValueError("rec_reference must be 'same' or 'other'")
+        use_other_reference = rec_reference == 'other'
+        if use_other_reference and use_other_nce:
+            raise ValueError("rec_reference and writer_nce_target cannot both be 'other': "
+                             "G would be compared with the word it reads")
+        if use_other_reference and float(opt.training.get('lambda_wst', 0)) > 0:
+            raise ValueError("lambda_wst compares pixels and needs rec_reference 'same'")
+        need_pairs = use_real_nce or use_other_nce or use_other_reference
         train_set = get_dataset(opt.dataset, opt.training.dset_split)
         if need_pairs:
             if opt.training.sort_input:
@@ -393,7 +407,8 @@ class AdversarialModel(BaseModel):
 
                     reconstruction = (real_lbs.long(), real_lb_lens) if need_rec else None
                     fake_imgs, style_imgs, enc_mu, enc_logvar, z, *rec = self.generate_training_pair(
-                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens, reconstruction)
+                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens, reconstruction,
+                        others if use_other_reference else None)
                     style_img_lens = fake_lb_lens * self.opt.char_width
 
                     ### Concatenating all generated images in a batch ###

@@ -1,10 +1,12 @@
 """Writer InfoNCE between different words by one writer, on real words (W) and generated words (G)."""
 import unittest
+from types import SimpleNamespace
 
 import torch
 from torch.nn import functional as F
 
 from lib.pairs import WriterPairs
+from networks.model import AdversarialModel
 from networks.module import WriterIdentifier
 from networks.reconstruction import other_word_nce, real_word_nce, word_features, writer_nce
 
@@ -98,6 +100,28 @@ class WriterPairTests(unittest.TestCase):
                 (self.assertGreater if n >= 48 else self.assertEqual)(grad.abs().sum().item(), 0)
         for before, after in zip(stats, w.buffers()):
             torch.testing.assert_close(before, after)
+
+    def test_word_is_written_from_the_other_word(self):
+        model = AdversarialModel.__new__(AdversarialModel)
+        # Style = mean grey level of the reference, image = that style on the width of the text.
+        encode = lambda x, n, *_, **__: (((x.mean((1, 2, 3))[:, None],) * 3), None)
+        write = lambda z, y, n, local=None: z[:, -1, None, None, None].expand(-1, 1, 32, 16 * int(n.max()))
+        model.models = SimpleNamespace(G=write, E=encode, W=SimpleNamespace(cnn_backbone=None))
+        model.z, model.noise_dim = SimpleNamespace(sample_=lambda: torch.zeros(2, 3)), 2
+        read = torch.tensor([.1, .2])[:, None, None, None].expand(-1, 1, 32, 48).requires_grad_()
+        other = torch.tensor([.7, .8])[:, None, None, None].expand(-1, 1, 32, 64).requires_grad_()
+        new, old = (torch.ones(2, 2), torch.tensor([2, 2])), (torch.ones(2, 3), torch.tensor([3, 3]))
+        widths = torch.tensor([48, 48]), torch.tensor([64, 64])
+        _, style, mu, _, _, rec = model.generate_training_pair(read, widths[0], *new, old, (other, widths[1]))
+        torch.testing.assert_close(rec[:, 0, 0, 0], torch.tensor([.7, .8]))
+        torch.testing.assert_close(style[:, 0, 0, 0], torch.tensor([.1, .2]))  # new words: as before
+        torch.testing.assert_close(mu[:, 0], torch.tensor([.1, .2]))
+        self.assertEqual(rec.shape, read.shape)  # as wide as the word it is compared with
+        grads = torch.autograd.grad(rec.sum(), (read, other), allow_unused=True)
+        self.assertIsNone(grads[0])
+        self.assertGreater(grads[1].abs().sum().item(), 0)
+        *_, rec = model.generate_training_pair(read, widths[0], *new, old)
+        torch.testing.assert_close(rec[:, 0, 0, 0], torch.tensor([.1, .2]))
 
 
 if __name__ == '__main__':

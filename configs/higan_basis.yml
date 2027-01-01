@@ -120,6 +120,9 @@ GenModel:
   # normalize(sqrt(share) * normalize(linear(style)) + sqrt(1 - share) * noise). false gives job 1041.
   seed_from_style: false
   seed_style_share: 0.8  # reached after training.seed_ramp_epochs
+  # Conditional BatchNorm on the text of the whole word (and the style) in the first blocks of G, so all
+  # letters of a word share one size: "w" is tall in "was" and low in "with". 0 gives run ink_rows_fdl.
+  word_cbn_blocks: 2
 
 
 DiscModel:

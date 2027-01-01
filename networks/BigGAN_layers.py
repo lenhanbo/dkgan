@@ -423,10 +423,12 @@ class GBlock(nn.Module):
         # upsample layers
         self.upsample = upsample
 
-    def forward(self, x, y, local_tokens=None, trace=None, valid=None, out_valid=None):
+    def forward(self, x, y, local_tokens=None, trace=None, valid=None, out_valid=None, word=None):
         # cBN can turn padded zeros into nonzero features. Mask before each
         # spatial convolution, including the optional local depthwise branch.
         h = self.bn1(x, y, valid=valid)
+        if hasattr(self, 'word1'):
+            h = self.word1(h, word, y)
         if hasattr(self, 'basis1'):
             h = self.basis1(h, y, valid)
         h = self.activation(h)
@@ -439,6 +441,8 @@ class GBlock(nn.Module):
         if local_tokens is not None and self.local.before_cbn:
             content = self.local(content, local_tokens, valid=out_valid, trace=trace)
         h = self.bn2(content, y, valid=out_valid)
+        if hasattr(self, 'word2'):
+            h = self.word2(h, word, y)
         if hasattr(self, 'basis2'):
             h = self.basis2(h, y, out_valid)
         h = self.activation(h)

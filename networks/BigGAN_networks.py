@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from . import BigGAN_layers as layers
 from .local_style import ChannelModulation, LocalModulation, StyleBasis
 from .pen import pen_npr
+from .word_text import WordScale, WordText
 from networks.utils import init_weights, _len2mask, make_one_hot
 
 # Architectures for G
@@ -46,7 +47,8 @@ class Generator(nn.Module):
                  init='ortho', G_param='SN', norm_style='bn', bn_linear='embed', input_nc=3,
                  one_hot=False, first_layer=False, one_hot_k=1, local_style=False,
                  local_routing='spatial', basis_count=0, basis_gain=False, basis_sizes=None,
-                 basis_spatial=False, seed_from_style=False, seed_style_share=0.8):
+                 basis_spatial=False, seed_from_style=False, seed_style_share=0.8,
+                 word_cbn_blocks=0, word_dim=128):
         super(Generator, self).__init__()
         dim_z = style_dim
         self.name = 'G'
@@ -283,6 +285,20 @@ class Generator(nn.Module):
             self.register_buffer('seed_share', torch.tensor(0.))
             self.set_seed_share(seed_style_share)
 
+        self.word_text = None
+        if not 0 <= word_cbn_blocks <= len(self.blocks):
+            raise ValueError(f"word_cbn_blocks must be between 0 and {len(self.blocks)}")
+        if word_cbn_blocks:
+            if not (self.hier and first_layer and one_hot) or self.G_shared:
+                raise ValueError("word_cbn_blocks requires hierarchical first-layer HiGAN with one_hot")
+            # Do not shift the random numbers used to initialise the other networks.
+            with torch.random.fork_rng(devices=[]):
+                self.word_text = WordText(self.n_classes, word_dim)
+                for stage in self.blocks[:word_cbn_blocks]:
+                    block = stage[0]
+                    block.word1 = WordScale(block.in_channels, word_dim, self.z_chunk_size)
+                    block.word2 = WordScale(block.out_channels, word_dim, self.z_chunk_size)
+
         self.local_style = local_style
         if local_style:
             if self.arch['out_channels'] != [128, 64, 64]:
@@ -329,6 +345,7 @@ class Generator(nn.Module):
             if self.one_hot:
                 # y = F.one_hot(y, self.n_classes).float().to(y.device)
                 y = make_one_hot(y, y_lens, self.n_classes).float().to(y.device)
+            word = self.word_text(y, y_lens) if self.word_text is not None else None
 
             # Each characters filter is modulated by the noise vector
             if self.one_hot_k==1:
@@ -381,7 +398,7 @@ class Generator(nn.Module):
         for index, blocklist in enumerate(self.blocks):
             scale = self.arch['upsample'][index][1]
             out_valid = valid.repeat_interleave(scale, dim=-1) if scale != 1 else valid
-            args = {}
+            args = {} if self.word_text is None else {'word': word}
             if chunks is not None:
                 args["local_tokens"] = chunks[index]
                 args["trace"] = trace.setdefault(f"block{index+1}", {}) if trace is not None else None

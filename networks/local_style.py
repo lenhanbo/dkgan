@@ -106,6 +106,7 @@ def configure_basis_checkpoint(cfg, checkpoint):
     if spatial is not None and spatial.shape[1:] == (1, 7, 7):
         cfg.GenModel.basis_spatial = 'dw7'
     cfg.GenModel.seed_from_style = 'seed_style.weight' in weights
+    cfg.GenModel.word_cbn_blocks = sum(key.endswith('.0.word1.scale.weight') for key in weights)
 
 
 class StyleBasis(nn.Module):

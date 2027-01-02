@@ -432,7 +432,7 @@ class Discriminator(nn.Module):
                  num_D_SVs=1, num_D_SV_itrs=1, D_activation=nn.ReLU(inplace=False),
                  SN_eps=1e-12, output_dim=1, D_fp16=False,
                  init='ortho', D_param='SN', bn_linear='embed', input_nc=3, one_hot=False,
-                 pen_npr=False):
+                 pen_npr=False, mask_padding=False):
         super(Discriminator, self).__init__()
         self.name = 'D'
         # one_hot representation
@@ -462,6 +462,8 @@ class Discriminator(nn.Module):
         # Architecture
         # Also show D how the ink changes along the pen stroke (one more input channel)
         self.pen_npr = pen_npr
+        # Keep the batch padding out of every convolution, not only out of the final sum
+        self.mask_padding = mask_padding
         self.arch = D_arch(self.ch, self.attention, input_nc + int(pen_npr))[resolution]
 
         # Which convs, batchnorms, and linear layers to use
@@ -537,10 +539,15 @@ class Discriminator(nn.Module):
         # print('Discriminator y:', y)
         # Stick x into h for cleaner for loops without flow control
         h = x
+        word = None
+        if self.mask_padding and x_lens is not None:
+            word = _len2mask(x_lens.int(), x.size(-1), x.dtype).to(x.device)[:, None, None]
         # Loop over blocks
         for index, blocklist in enumerate(self.blocks):
             for block in blocklist:
-                h = block(h)
+                h = block(h) if word is None else block(h, word)
+            if word is not None and self.arch['downsample'][index]:
+                word = word[..., ::2]
         # Apply global sum pooling as in SN-GAN
         if x_lens is None:
             h = torch.sum(self.activation(h), [2, 3])

@@ -17,7 +17,7 @@ except ModuleNotFoundError:
     from tensorboardX import SummaryWriter
 
 from fid_kid import calculate_kid_fid
-from networks.utils import _info, set_requires_grad, get_scheduler, idx_to_words, rand_clip
+from networks.utils import _info, set_requires_grad, get_scheduler, idx_to_words, rand_clip, cat_words
 from networks.BigGAN_networks import Generator, Discriminator
 from networks.module import Recognizer, WriterIdentifier, StyleEncoder
 from lib.datasets import get_dataset, get_collect_fn, Hdf5Dataset
@@ -225,6 +225,9 @@ class AdversarialModel(BaseModel):
                              "G would be compared with the word it reads")
         if use_other_reference and float(opt.training.get('lambda_wst', 0)) > 0:
             raise ValueError("lambda_wst compares pixels and needs rec_reference 'same'")
+        rec_to_critics = opt.training.get('rec_to_critics', False)
+        if type(rec_to_critics) is not bool:
+            raise ValueError("rec_to_critics must be true or false")
         need_pairs = use_real_nce or use_other_nce or use_other_reference
         train_set = get_dataset(opt.dataset, opt.training.dset_split)
         if need_pairs:
@@ -284,6 +287,8 @@ class AdversarialModel(BaseModel):
         rec_metrics = [k for k, v in rec_weights.items() if v or (letter_weight and k.startswith('letter_'))]
         if use_real_nce:
             rec_metrics.append('writer_nce_real')
+        if rec_to_critics:
+            rec_metrics.append('rec_disc_loss')
         wst_metrics = ['wst_s1', 'wst_s2', 'wst_total'] if wst is not None else []
         self.averager_meters = AverageMeterManager(['adv_loss', 'fake_disc_loss',
                                                     'real_disc_loss', 'info_loss',
@@ -337,7 +342,7 @@ class AdversarialModel(BaseModel):
             # Wait with CTC: single letters need a writer network that has learned some style.
             use_letters = use_fake_ctc and letter_weight
             use_ink_rows = rec_weights['ink_rows'] > 0
-            need_rec = (use_ctc_fm or use_writer_nce or use_letters or use_ink_rows
+            need_rec = (rec_to_critics or use_ctc_fm or use_writer_nce or use_letters or use_ink_rows
                         or fdl is not None or wst is not None)
             self.print(f"Epoch {epoch} | CTC-real ON | CTC-fake {'ON' if use_fake_ctc else 'OFF'} "
                        f"(starts at epoch {warmup + 1})")
@@ -386,16 +391,22 @@ class AdversarialModel(BaseModel):
                     fake_lbs, fake_lb_lens = self.label_converter.encode_batch(sampled_words)
                     fake_lbs, fake_lb_lens = fake_lbs.to(device).detach(), fake_lb_lens.to(device).detach()
 
-                    fake_imgs, style_imgs, _, _, _ = self.generate_training_pair(
-                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens)
+                    # HiGAN+ also shows D the rewritten words: the same texts as the real images.
+                    reconstruction = (real_lbs.long(), real_lb_lens) if rec_to_critics else None
+                    fake_imgs, style_imgs, _, _, _, *rec = self.generate_training_pair(
+                        real_imgs, real_img_lens, fake_lbs, fake_lb_lens, reconstruction,
+                        others if use_other_reference and rec_to_critics else None)
 
-                    cat_fake_imgs = torch.cat([fake_imgs, style_imgs], dim=0)
-                    cat_fake_lb_lens = fake_lb_lens.repeat(2,).detach()
+                    cat_fake_imgs = cat_words(fake_imgs, style_imgs, *rec)
+                    cat_fake_lb_lens = torch.cat([fake_lb_lens] * 2 + [real_lb_lens] * len(rec))
                     cat_fake_img_lens = cat_fake_lb_lens * self.opt.char_width
 
                 ### Compute discriminative loss for real & fake samples ###
                 fake_disc = self.models.D(cat_fake_imgs.detach(), cat_fake_img_lens, cat_fake_lb_lens)
                 fake_disc_loss = torch.mean(F.relu(1.0 + fake_disc))
+                if rec_to_critics:
+                    rec_disc = fake_disc[2 * len(fake_imgs):].detach()
+                    self.averager_meters.update('rec_disc_loss', F.relu(1.0 + rec_disc).mean().item())
 
                 real_disc= self.models.D(real_imgs, real_img_lens, real_lb_lens)
                 real_disc_loss = torch.mean(F.relu(1.0 - real_disc))
@@ -433,8 +444,10 @@ class AdversarialModel(BaseModel):
                     style_img_lens = fake_lb_lens * self.opt.char_width
 
                     ### Concatenating all generated images in a batch ###
-                    cat_fake_imgs = torch.cat([fake_imgs, style_imgs], dim=0)
-                    cat_fake_lb_lens = fake_lb_lens.repeat(2,).detach()
+                    # The rewritten words go to D, the recognizer and the writer classifier too, as in HiGAN+.
+                    judged = rec if rec_to_critics else []
+                    cat_fake_imgs = cat_words(fake_imgs, style_imgs, *judged)
+                    cat_fake_lb_lens = torch.cat([fake_lb_lens] * 2 + [real_lb_lens] * len(judged))
                     cat_fake_img_lens = cat_fake_lb_lens * self.opt.char_width
 
                     ###################################################
@@ -450,8 +463,10 @@ class AdversarialModel(BaseModel):
                     info_loss = torch.mean(torch.abs(styles - z[:, -self.opt.EncModel.style_dim:].detach()))
 
                     ### Writer Identify Loss ###
-                    recn_wid_logits = self.models.W(style_imgs, style_img_lens)
-                    fake_wid_loss = self.classify_loss(recn_wid_logits, real_wids)
+                    recn_wid_logits = self.models.W(
+                        cat_words(style_imgs, *judged),
+                        torch.cat([style_img_lens] + [real_lb_lens * self.opt.char_width] * len(judged)))
+                    fake_wid_loss = self.classify_loss(recn_wid_logits, real_wids.repeat(1 + len(judged)))
 
                     ### KL-Divergence Loss ###
                     kl_loss = KLloss(enc_mu, enc_logvar)
@@ -466,7 +481,8 @@ class AdversarialModel(BaseModel):
                     weighted_ctc = adv_loss.new_zeros(())
                     if use_fake_ctc:
                         logits = self.models.R(cat_fake_imgs)
-                        fake_ctc_loss = self.ctc_loss(logits, fake_lbs.repeat(2, 1),
+                        texts = cat_words(*[v.long() for v in [fake_lbs] * 2 + [real_lbs] * len(judged)], value=0)
+                        fake_ctc_loss = self.ctc_loss(logits, texts,
                                                       cat_fake_img_lens // ctc_len_scale, cat_fake_lb_lens)
                         grad_ocr = torch.autograd.grad(fake_ctc_loss, logits, retain_graph=True)[0]
                         gp_ctc = (std_grad_adv / (grad_ocr.std() + 1e-8)).detach() + 1
@@ -548,6 +564,8 @@ class AdversarialModel(BaseModel):
                     if wst is not None:
                         info += (f" WST-S1:{meter_vals['wst_s1']:.6f} WST-S2:{meter_vals['wst_s2']:.6f}"
                                  f" WST:{meter_vals['wst_total']:.6f}")
+                    if rec_to_critics:
+                        info += f" D-rec:{meter_vals['rec_disc_loss']:.4f}"
                     if use_writer_nce:
                         info += f" Writer-NCE:{meter_vals['writer_nce']:.5f}"
                     if use_ink_rows:

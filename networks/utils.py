@@ -4,6 +4,7 @@ from itertools import groupby
 import cv2
 import torch
 from torch import nn
+import torch.nn.functional as F
 from torch.nn import init
 from torch.optim import lr_scheduler
 from networks.block import AdaptiveInstanceNorm2d, Identity, AdaptiveInstanceLayerNorm2d, InstanceLayerNorm2d
@@ -234,6 +235,12 @@ def make_one_hot(labels, len_labels, n_class):
     valid = positions[None, :] < len_labels.to(labels.device)[:, None]
     indices = (labels.long() - 1).clamp_min(0)
     return torch.nn.functional.one_hot(indices, n_class).float() * valid[..., None]
+
+
+def cat_words(*sets, value=-1.):
+    """Join batches of word images (or label rows, value=0) of different widths, filled up on the right."""
+    width = max(x.size(-1) for x in sets)
+    return torch.cat([F.pad(x, (0, width - x.size(-1)), value=value) for x in sets])
 
 
 def rand_clip(imgs, img_lens, min_clip_width=64):

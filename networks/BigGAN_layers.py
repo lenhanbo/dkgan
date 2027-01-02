@@ -493,7 +493,11 @@ class DBlock(nn.Module):
                 x = self.conv_sc(x)
         return x
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
+        # mask: 1 on the word, 0 behind it. Cleared before each 3x3 convolution, the padding looks like
+        # the border of a picture that ends with the word.
+        if mask is not None:
+            x = x * mask
         if self.preactivation:
             # h = self.activation(x) # NOT TODAY SATAN
             # Andy's note: This line *must* be an out-of-place ReLU or it
@@ -502,7 +506,8 @@ class DBlock(nn.Module):
         else:
             h = x
         h = self.conv1(h)
-        h = self.conv2(self.activation(h))
+        h = self.activation(h)
+        h = self.conv2(h if mask is None else h * mask)
         if self.downsample:
             h = self.downsample(h)
 

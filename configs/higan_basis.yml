@@ -49,6 +49,10 @@ training:
   # Frequency distribution loss on the picture itself (no CNN features), rewritten word vs the real one.
   # Sharpness and stroke structure, tolerant to small shifts. 0.0 = run ink_rows.
   lambda_fdl: 1.0  # as in FW-GAN and SpiS-GAN; about 0.7 of the gradient of writer_nce at job 1041
+  # Rewritten words are also judged by D, the recognizer (CTC) and the writer classifier, as in HiGAN+.
+  # Otherwise D sees only dictionary words as fakes (9.4 letters, real words 4.4) and favours short words.
+  # false, together with DiscModel.mask_padding false, gives run word_cbn.
+  rec_to_critics: true
   wst_j: 2
   wst_l: 8
   # sampling and saving
@@ -142,6 +146,9 @@ DiscModel:
   input_nc: 1
   one_hot: true
   pen_npr: true  # D also sees ink changes along the stroke; false gives job 716
+  # D scores a word the same alone and padded in a batch. false (run word_cbn and before): the padding
+  # reached the last letters through the convolutions and moved the score by about 4.
+  mask_padding: true
 
 
 OcrModel:
